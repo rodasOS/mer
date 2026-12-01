@@ -36,10 +36,10 @@ pub struct PaneContext {
     pub cwd: Option<PathBuf>,
     /// Current git branch (or a short commit id when detached). `None` outside a repository.
     pub branch: Option<String>,
-    /// Active node version, when it comes from nvm.
+    /// Active node version, as the chosen version manager (fnm or nvm) reports it.
     pub node: Option<String>,
-    /// Where nvm keeps its versions, as the shell knows it.
-    pub nvm_dir: Option<PathBuf>,
+    /// Where that manager keeps its versions, as the shell knows it.
+    pub node_dir: Option<PathBuf>,
     /// What the project asks for, read lazily: only when the folder or branch changes.
     pub required_node: Option<NodeNeed>,
     /// The `(folder, branch)` `required_node` was read for, so it is not read again for nothing.
@@ -52,6 +52,16 @@ impl PaneContext {
     /// There is something to show.
     pub fn has_chips(&self) -> bool {
         self.branch.is_some() || self.node.is_some()
+    }
+
+    /// Stores what the shell reported about node. A different manager folder (the user switched
+    /// manager) makes `required_node` stale: it was matched against another list of versions.
+    pub fn set_node(&mut self, version: Option<String>, dir: Option<PathBuf>) {
+        if self.node_dir != dir {
+            self.need_read_for = None;
+        }
+        self.node = version;
+        self.node_dir = dir;
     }
 
     /// The active version against the one the project asks for.
@@ -180,6 +190,20 @@ mod tests {
         context.cwd = Some("/b".into());
         assert!(context.needs_node_lookup());
         assert!(!PaneContext::default().needs_node_lookup(), "no folder reported yet");
+    }
+
+    #[test]
+    fn switching_manager_makes_the_project_lookup_stale() {
+        let mut context = PaneContext { cwd: Some("/a".into()), ..PaneContext::default() };
+        context.set_node(Some("v22.1.0".into()), Some("/fnm".into()));
+        context.need_read_for = Some(("/a".into(), None));
+        // A new version in the same manager keeps what was read.
+        context.set_node(Some("v24.15.0".into()), Some("/fnm".into()));
+        assert!(!context.needs_node_lookup());
+        // Another manager folder: the installed list changed, so read again.
+        context.set_node(Some("v24.15.0".into()), Some("/nvm".into()));
+        assert!(context.needs_node_lookup());
+        assert_eq!(context.node.as_deref(), Some("v24.15.0"));
     }
 
     #[test]

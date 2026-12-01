@@ -19,13 +19,10 @@ pub use hooks::{
 };
 pub use install::{backup_once, replace_file, shell_quote};
 pub use long_command::{format_duration, is_interactive, should_notify};
-pub use node::{
-    NodeNeed, installed_versions, is_alias, nvm_dir, parse_version_file, required_version, resolve,
-    use_input,
-};
+pub use node::{NodeManager, NodeNeed, is_alias, parse_version_file, required_version, resolve};
 pub use process::{
-    COMMAND_MARKER, CONTEXT_MARKER, ForegroundProcess, ShellReport, StatInfo, command_from_title,
-    context_from_title, foreground, parse_stat, program_label,
+    COMMAND_MARKER, CONTEXT_MARKER, ForegroundProcess, NodeReport, ShellReport, StatInfo,
+    command_from_title, context_from_title, foreground, parse_stat, program_label,
 };
 pub use registry::{AgentRegistry, AgentRule};
 pub use shell::{ZSHRC_LINE, command_input, patch_zshrc, zsh_init_script};

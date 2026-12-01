@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use mer_agents::NodeManager;
 use serde::{Deserialize, Serialize};
 
 /// Complete user configuration. Every field has a default so partial files work.
@@ -80,6 +81,9 @@ pub struct Terminal {
     /// On the node chip and picker, show the version the project's `.nvmrc` asks for. Read
     /// lazily (when the folder or branch changes), never by running `nvm`.
     pub node_version_hint: bool,
+    /// Which node version manager the chip and its list follow. Reading and switching only:
+    /// `mer` never runs it to find out.
+    pub node_manager: NodeManager,
 }
 
 /// Space (workspace) behaviour.
@@ -157,6 +161,7 @@ impl Default for Terminal {
             scrollbar: true,
             context_chips: true,
             node_version_hint: true,
+            node_manager: NodeManager::default(),
         }
     }
 }
@@ -219,6 +224,7 @@ mod tests {
         assert_eq!(c.terminal.shell, None);
         assert_eq!(c.terminal.scrollback, 10_000);
         assert!(c.terminal.scrollbar && c.terminal.context_chips && c.terminal.node_version_hint);
+        assert_eq!(c.terminal.node_manager, NodeManager::Fnm, "fnm unless told otherwise");
         assert_eq!(c.spaces.auto_sleep_minutes, 0);
         assert!(c.spaces.restore_scrollback);
         assert!(!c.spaces.keep_running_on_close, "closing the window closes mer by default");
@@ -285,6 +291,16 @@ mod tests {
         assert_eq!(c.agents.long_command_seconds, 30);
         let off: Config = toml::from_str("[agents]\nlong_command_seconds = 0\n").unwrap();
         assert_eq!(off.agents.long_command_seconds, 0);
+    }
+
+    #[test]
+    fn the_node_manager_is_fnm_unless_the_file_says_otherwise() {
+        let old: Config = toml::from_str("[terminal]\nscrollback = 5000\n").unwrap();
+        assert_eq!(old.terminal.node_manager, NodeManager::Fnm);
+        let nvm: Config = toml::from_str("[terminal]\nnode_manager = \"nvm\"\n").unwrap();
+        assert_eq!(nvm.terminal.node_manager, NodeManager::Nvm);
+        let back: Config = toml::from_str(&toml::to_string(&nvm).unwrap()).unwrap();
+        assert_eq!(back.terminal.node_manager, NodeManager::Nvm);
     }
 
     #[test]

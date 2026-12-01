@@ -61,30 +61,45 @@ pub fn command_from_title(title: &str) -> Option<&str> {
 }
 
 /// Prefix of the title the shell integration sends at every prompt
-/// (`ESC ] 2 ; mer:ctx:node=<version>;nvm=<dir>;cwd=<folder> BEL`). Private, never shown.
+/// (`ESC ] 2 ; mer:ctx:node=<v>;nvm=<dir>;fnm=<v>;fnmdir=<dir>;cwd=<folder> BEL`). Private, never
+/// shown.
 pub const CONTEXT_MARKER: &str = "mer:ctx:";
+
+/// What one node version manager says at a prompt.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeReport {
+    /// Active node version (`v24.15.0`); `None` when the manager is not active in the shell.
+    pub version: Option<String>,
+    /// Where the manager keeps its versions.
+    pub dir: Option<std::path::PathBuf>,
+}
 
 /// What the shell reports at a prompt.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShellReport {
-    /// Active nvm node version (`v24.15.0`); `None` without nvm.
-    pub node: Option<String>,
-    /// Where nvm keeps its versions.
-    pub nvm_dir: Option<std::path::PathBuf>,
+    pub nvm: NodeReport,
+    pub fnm: NodeReport,
     /// Folder the shell is in.
     pub cwd: Option<std::path::PathBuf>,
 }
 
 /// The prompt report carried by a shell-integration title, if this is one. The folder comes
-/// last because it is the only field that may contain `;`.
+/// last because it is the only field that may contain `;`. The `fnm` fields are optional, so a
+/// shell started before they existed still reports.
 pub fn context_from_title(title: &str) -> Option<ShellReport> {
     let rest = title.strip_prefix(CONTEXT_MARKER)?;
     let (node, rest) = rest.strip_prefix("node=")?.split_once(";nvm=")?;
-    let (nvm_dir, cwd) = rest.split_once(";cwd=")?;
+    let (head, cwd) = rest.split_once(";cwd=")?;
+    let (nvm_dir, fnm) = match head.split_once(";fnm=") {
+        Some((nvm_dir, fnm)) => (nvm_dir, Some(fnm.split_once(";fnmdir=")?)),
+        None => (head, None),
+    };
     let text = |value: &str| Some(value.trim().to_owned()).filter(|value| !value.is_empty());
+    let version = |value: &str| text(value).filter(|value| value.starts_with('v'));
+    let (fnm_version, fnm_dir) = fnm.unwrap_or(("", ""));
     Some(ShellReport {
-        node: text(node).filter(|node| node.starts_with('v')),
-        nvm_dir: text(nvm_dir).map(Into::into),
+        nvm: NodeReport { version: version(node), dir: text(nvm_dir).map(Into::into) },
+        fnm: NodeReport { version: version(fnm_version), dir: text(fnm_dir).map(Into::into) },
         cwd: text(cwd).map(Into::into),
     })
 }
@@ -235,9 +250,28 @@ mod tests {
     fn a_prompt_report_is_read_back() {
         let report =
             context_from_title("mer:ctx:node=v24.15.0;nvm=/home/a/.nvm;cwd=/home/a/dev").unwrap();
-        assert_eq!(report.node.as_deref(), Some("v24.15.0"));
-        assert_eq!(report.nvm_dir, Some("/home/a/.nvm".into()));
+        assert_eq!(report.nvm.version.as_deref(), Some("v24.15.0"));
+        assert_eq!(report.nvm.dir, Some("/home/a/.nvm".into()));
+        assert_eq!(report.fnm, NodeReport::default(), "an old shell says nothing about fnm");
         assert_eq!(report.cwd, Some("/home/a/dev".into()));
+    }
+
+    #[test]
+    fn a_prompt_report_carries_both_managers() {
+        let report = context_from_title(
+            "mer:ctx:node=;nvm=/home/a/.nvm;fnm=v22.1.0;fnmdir=/home/a/.local/share/fnm;cwd=/home/a/dev",
+        )
+        .unwrap();
+        assert_eq!(report.nvm.version, None);
+        assert_eq!(report.fnm.version.as_deref(), Some("v22.1.0"));
+        assert_eq!(report.fnm.dir, Some("/home/a/.local/share/fnm".into()));
+        assert_eq!(report.cwd, Some("/home/a/dev".into()));
+    }
+
+    #[test]
+    fn a_manager_version_that_is_not_a_version_is_dropped() {
+        let report = context_from_title("mer:ctx:node=;nvm=;fnm=system;fnmdir=;cwd=/tmp").unwrap();
+        assert_eq!(report.fnm.version, None);
     }
 
     #[test]
@@ -248,8 +282,9 @@ mod tests {
 
     #[test]
     fn a_folder_with_semicolons_survives() {
-        let report = context_from_title("mer:ctx:node=;nvm=;cwd=/tmp/a;b;cwd=c").unwrap();
-        assert_eq!(report.cwd, Some("/tmp/a;b;cwd=c".into()));
+        let report =
+            context_from_title("mer:ctx:node=;nvm=;fnm=;fnmdir=;cwd=/tmp/a;b;fnm=x;cwd=c").unwrap();
+        assert_eq!(report.cwd, Some("/tmp/a;b;fnm=x;cwd=c".into()));
     }
 
     #[test]

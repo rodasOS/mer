@@ -13,7 +13,7 @@ use gpui::{
     MouseButton, MouseDownEvent, ParentElement, Pixels, Point, SharedString,
     StatefulInteractiveElement, Styled, anchored, div, prelude::FluentBuilder as _,
 };
-use mer_agents::ShellReport;
+use mer_agents::{NodeManager, ShellReport};
 use mer_core::{Accent, NodeFit, NodeNeed, PaneContext, PaneId, filter_items};
 
 use super::{Focus, WorkspaceView};
@@ -84,6 +84,11 @@ impl WorkspaceView {
         cx.global::<AppSettings>().config.terminal.node_version_hint
     }
 
+    /// The node version manager chosen in Settings (an in-memory read).
+    fn node_manager(cx: &Context<Self>) -> NodeManager {
+        cx.global::<AppSettings>().config.terminal.node_manager
+    }
+
     /// Applies a change to a pane's context and redraws if it changed anything.
     fn update_context(
         &mut self,
@@ -127,15 +132,16 @@ impl WorkspaceView {
             return;
         }
         let cwd = report.cwd.clone();
+        let manager = Self::node_manager(cx);
         self.update_context(id, cx, |context| {
             // A different folder may be a different repository: forget the branch until read.
             if context.cwd != report.cwd {
                 context.branch = None;
             }
             context.at_prompt = true;
+            let node = manager.report(&report).clone();
+            context.set_node(node.version, node.dir);
             context.cwd = report.cwd;
-            context.node = report.node;
-            context.nvm_dir = report.nvm_dir;
         });
         let Some(cwd) = cwd else { return };
         // `.git/HEAD` is tiny, but it is still the disk: read it off the interface thread.
@@ -180,15 +186,17 @@ impl WorkspaceView {
         }
         let Some(cwd) = context.cwd.clone() else { return };
         let key = (cwd.clone(), context.branch.clone());
-        let nvm_dir = context.nvm_dir.clone();
+        let manager = Self::node_manager(cx);
+        let node_dir = context.node_dir.clone();
         // Marked before reading, so a burst of prompts reads once.
         self.update_context(id, cx, |context| context.need_read_for = Some(key.clone()));
         cx.spawn(async move |this, cx| {
             let need = cx
                 .background_executor()
                 .spawn(async move {
-                    let installed = mer_agents::nvm_dir(nvm_dir.as_deref())
-                        .map(|dir| mer_agents::installed_versions(&dir))
+                    let installed = manager
+                        .dir(node_dir.as_deref())
+                        .map(|dir| manager.installed_versions(&dir))
                         .unwrap_or_default();
                     read_node_need(&cwd, &installed)
                 })
@@ -252,6 +260,7 @@ impl WorkspaceView {
 
         // The lists are read now, once, away from the interface thread.
         let hint = Self::hint_enabled(cx);
+        let manager = Self::node_manager(cx);
         cx.spawn(async move |this, cx| {
             let (items, need) = cx
                 .background_executor()
@@ -265,8 +274,9 @@ impl WorkspaceView {
                             None,
                         ),
                         PickerKind::Node => {
-                            let items = mer_agents::nvm_dir(context.nvm_dir.as_deref())
-                                .map(|dir| mer_agents::installed_versions(&dir))
+                            let items = manager
+                                .dir(context.node_dir.as_deref())
+                                .map(|dir| manager.installed_versions(&dir))
                                 .unwrap_or_default();
                             let need = context
                                 .cwd
@@ -291,6 +301,7 @@ impl WorkspaceView {
         need: Option<NodeNeed>,
         cx: &mut Context<Self>,
     ) {
+        let manager = Self::node_manager(cx);
         let Some(picker) = self.picker.as_mut().filter(|p| p.kind == kind && p.pane == id) else {
             return;
         };
@@ -300,8 +311,10 @@ impl WorkspaceView {
             (_, true) => Some((format!("{} says {}", need.file, need.spec), false)),
             (None, false) => Some((
                 format!(
-                    "{} asks for {}, which is not installed (nvm install {})",
-                    need.file, need.spec, need.spec
+                    "{} asks for {}, which is not installed ({})",
+                    need.file,
+                    need.spec,
+                    manager.install_hint(&need.spec)
                 ),
                 true,
             )),
@@ -349,7 +362,7 @@ impl WorkspaceView {
         }
         let input = match picker.kind {
             PickerKind::Branch => mer_agents::switch_input(&choice),
-            PickerKind::Node => mer_agents::use_input(&choice),
+            PickerKind::Node => Self::node_manager(cx).use_input(&choice),
         };
         if let (Some(input), Some(live)) = (input, self.live.get(&picker.pane)) {
             live.view.read(cx).write_text(&input);
@@ -386,7 +399,13 @@ impl WorkspaceView {
     }
 
     /// The node chip: the active version, marked by how it compares with what the project asks for.
-    fn node_chip(&self, context: &PaneContext, node: &str, hint: bool) -> Chip {
+    fn node_chip(
+        &self,
+        context: &PaneContext,
+        node: &str,
+        hint: bool,
+        manager: NodeManager,
+    ) -> Chip {
         let green = self.palette.ansi[2];
         let (amber, red) = (accent_color(Accent::Amber), accent_color(Accent::Red));
         let need = context.required_node.as_ref().filter(|_| hint);
@@ -401,7 +420,7 @@ impl WorkspaceView {
             }
             (NodeFit::NotInstalled, Some(need)) => {
                 let asks = format!("{} asks for {}, which is not installed", need.file, need.spec);
-                let hint = format!("Run: nvm install {}", need.spec);
+                let hint = format!("Run: {}", manager.install_hint(&need.spec));
                 (red, format!("{node} → {} ✗", need.spec), Some(red), vec![asks, hint])
             }
             (_, Some(need)) if need.alias => {
@@ -429,8 +448,9 @@ impl WorkspaceView {
         // Cheap and without `/proc`: a program is known to run, or the shell is mid-command.
         let busy = pane.program.is_some() || !context.at_prompt;
         let hint = Self::hint_enabled(cx);
+        let manager = Self::node_manager(cx);
         let chips: Vec<Chip> = [
-            context.node.as_deref().map(|node| self.node_chip(context, node, hint)),
+            context.node.as_deref().map(|node| self.node_chip(context, node, hint, manager)),
             context.branch.as_ref().map(|branch| Chip {
                 kind: PickerKind::Branch,
                 glyph: "⎇",

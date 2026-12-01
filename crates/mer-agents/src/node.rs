@@ -1,12 +1,14 @@
-//! Node versions installed with nvm, for the node chip.
+//! Node versions installed with fnm or nvm, for the node chip.
 //!
-//! nvm keeps one folder per version under `<nvm dir>/versions/node`, so listing them is a
-//! directory read: no `nvm` (a shell function that takes a while to load) and no `node -v`.
+//! Each manager keeps one folder per version, so listing them is a directory read: no `nvm`
+//! (a shell function that takes a while to load), no `fnm` process and no `node -v`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::{command_input, shell_quote};
+use serde::{Deserialize, Serialize};
+
+use crate::{NodeReport, ShellReport, command_input, shell_quote};
 
 /// `v24.15.0` as numbers, for ordering. `None` for anything that is not a plain version.
 fn version_key(name: &str) -> Option<(u64, u64, u64)> {
@@ -88,23 +90,75 @@ pub fn sort_versions(names: impl IntoIterator<Item = String>) -> Vec<String> {
     versions.into_iter().map(|(_, name)| name).collect()
 }
 
-/// Where nvm lives: what the shell reported, else `$NVM_DIR`, else `~/.nvm`.
-pub fn nvm_dir(reported: Option<&Path>) -> Option<PathBuf> {
-    reported
-        .map(Path::to_owned)
-        .or_else(|| std::env::var_os("NVM_DIR").map(PathBuf::from))
-        .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".nvm")))
+/// The node version manager the user runs. Both keep one folder per installed version, so
+/// listing versions is a directory read: no `nvm`/`fnm` and no `node -v`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeManager {
+    #[default]
+    Fnm,
+    Nvm,
 }
 
-/// Installed versions, newest first. Empty when there is no nvm.
-pub fn installed_versions(nvm_dir: &Path) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(nvm_dir.join("versions/node")) else { return Vec::new() };
-    sort_versions(entries.flatten().filter_map(|entry| entry.file_name().into_string().ok()))
-}
+impl NodeManager {
+    /// Command name, as typed at the prompt.
+    pub fn command(self) -> &'static str {
+        match self {
+            Self::Fnm => "fnm",
+            Self::Nvm => "nvm",
+        }
+    }
 
-/// The keystrokes that switch to `version` at a shell prompt.
-pub fn use_input(version: &str) -> Option<String> {
-    command_input(&format!("nvm use {}", shell_quote(version)))
+    /// The part of a prompt report that belongs to this manager.
+    pub fn report(self, report: &ShellReport) -> &NodeReport {
+        match self {
+            Self::Fnm => &report.fnm,
+            Self::Nvm => &report.nvm,
+        }
+    }
+
+    /// Where the manager keeps its versions: what the shell reported, else the environment, else
+    /// the usual place.
+    pub fn dir(self, reported: Option<&Path>) -> Option<PathBuf> {
+        if let Some(dir) = reported {
+            return Some(dir.to_owned());
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        match self {
+            Self::Nvm => std::env::var_os("NVM_DIR")
+                .map(PathBuf::from)
+                .or_else(|| home.map(|home| home.join(".nvm"))),
+            Self::Fnm => std::env::var_os("FNM_DIR").map(PathBuf::from).or_else(|| {
+                // Older fnm used `~/.fnm`; current ones follow XDG.
+                let legacy = home.as_ref().map(|home| home.join(".fnm")).filter(|dir| dir.is_dir());
+                legacy
+                    .or_else(|| {
+                        std::env::var_os("XDG_DATA_HOME").map(|data| Path::new(&data).join("fnm"))
+                    })
+                    .or_else(|| home.map(|home| home.join(".local/share/fnm")))
+            }),
+        }
+    }
+
+    /// Installed versions, newest first. Empty when the manager is not there.
+    pub fn installed_versions(self, dir: &Path) -> Vec<String> {
+        let folder = match self {
+            Self::Nvm => "versions/node",
+            Self::Fnm => "node-versions",
+        };
+        let Ok(entries) = fs::read_dir(dir.join(folder)) else { return Vec::new() };
+        sort_versions(entries.flatten().filter_map(|entry| entry.file_name().into_string().ok()))
+    }
+
+    /// The keystrokes that switch to `version` at a shell prompt.
+    pub fn use_input(self, version: &str) -> Option<String> {
+        command_input(&format!("{} use {}", self.command(), shell_quote(version)))
+    }
+
+    /// What to run to get a version that is missing.
+    pub fn install_hint(self, spec: &str) -> String {
+        format!("{} install {spec}", self.command())
+    }
 }
 
 #[cfg(test)]
@@ -137,8 +191,36 @@ mod tests {
         for name in ["v18.20.4", "v24.15.0", "notes"] {
             fs::create_dir_all(root.path().join("versions/node").join(name)).unwrap();
         }
-        assert_eq!(installed_versions(root.path()), ["v24.15.0", "v18.20.4"]);
-        assert!(installed_versions(&root.path().join("missing")).is_empty());
+        let nvm = NodeManager::Nvm;
+        assert_eq!(nvm.installed_versions(root.path()), ["v24.15.0", "v18.20.4"]);
+        assert!(nvm.installed_versions(&root.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn versions_are_read_from_the_fnm_folder() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["v22.1.0", "v9.0.0", "system"] {
+            fs::create_dir_all(root.path().join("node-versions").join(name)).unwrap();
+        }
+        // An nvm-style folder is not where fnm keeps anything.
+        fs::create_dir_all(root.path().join("versions/node/v1.0.0")).unwrap();
+        assert_eq!(NodeManager::Fnm.installed_versions(root.path()), ["v22.1.0", "v9.0.0"]);
+    }
+
+    #[test]
+    fn fnm_is_the_default_manager() {
+        assert_eq!(NodeManager::default(), NodeManager::Fnm);
+    }
+
+    #[test]
+    fn a_manager_picks_its_part_of_the_report() {
+        let report = ShellReport {
+            nvm: NodeReport { version: Some("v18.0.0".into()), dir: None },
+            fnm: NodeReport { version: Some("v22.1.0".into()), dir: Some("/f".into()) },
+            cwd: None,
+        };
+        assert_eq!(NodeManager::Fnm.report(&report).version.as_deref(), Some("v22.1.0"));
+        assert_eq!(NodeManager::Nvm.report(&report).version.as_deref(), Some("v18.0.0"));
     }
 
     #[test]
@@ -200,12 +282,22 @@ mod tests {
     }
 
     #[test]
-    fn using_a_version_types_nvm_use() {
-        assert_eq!(use_input("v24.15.0").as_deref(), Some("\u{15}nvm use v24.15.0\r"));
+    fn using_a_version_types_the_managers_use_command() {
+        assert_eq!(
+            NodeManager::Nvm.use_input("v24.15.0").as_deref(),
+            Some("\u{15}nvm use v24.15.0\r")
+        );
+        assert_eq!(
+            NodeManager::Fnm.use_input("v24.15.0").as_deref(),
+            Some("\u{15}fnm use v24.15.0\r")
+        );
+        assert_eq!(NodeManager::Fnm.install_hint("22"), "fnm install 22");
     }
 
     #[test]
-    fn the_reported_nvm_dir_wins() {
-        assert_eq!(nvm_dir(Some(Path::new("/opt/nvm"))), Some(PathBuf::from("/opt/nvm")));
+    fn the_reported_dir_wins() {
+        for manager in [NodeManager::Nvm, NodeManager::Fnm] {
+            assert_eq!(manager.dir(Some(Path::new("/opt/x"))), Some(PathBuf::from("/opt/x")));
+        }
     }
 }

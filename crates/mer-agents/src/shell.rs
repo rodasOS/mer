@@ -14,7 +14,8 @@ const ZSHRC_COMMENT: &str = "# mer: name tabs after the command being run (only 
 /// The script `mer shell-init zsh` prints.
 ///
 /// `preexec` reports the command about to run; `precmd` reports, at each prompt, the folder and
-/// the nvm node version (`$NVM_BIN` is a plain parameter: no `node -v`, no process). Together
+/// the node version of nvm (`$NVM_BIN`) and of fnm (`$FNM_MULTISHELL_PATH`, a symlink that the `:A`
+/// modifier resolves inside zsh): plain parameters, no `node -v`, no process. Together
 /// they also say whether the shell is idle at its prompt or busy with a command.
 pub fn zsh_init_script() -> String {
     format!(
@@ -23,7 +24,7 @@ pub fn zsh_init_script() -> String {
          # never launches a process.\n\
          if [[ -n $MER_PANE_ID ]]; then\n  \
            _mer_preexec() {{ print -rn -- $'\\e]2;{COMMAND_MARKER}'\"${{1//[[:cntrl:]]/ }}\"$'\\a' }}\n  \
-           _mer_precmd() {{ print -rn -- $'\\e]2;{CONTEXT_MARKER}node='\"${{NVM_BIN:+${{NVM_BIN:h:t}}}}\"';nvm='\"${{NVM_DIR//[[:cntrl:]]/ }}\"';cwd='\"${{PWD//[[:cntrl:]]/ }}\"$'\\a' }}\n  \
+           _mer_precmd() {{ print -rn -- $'\\e]2;{CONTEXT_MARKER}node='\"${{NVM_BIN:+${{NVM_BIN:h:t}}}}\"';nvm='\"${{NVM_DIR//[[:cntrl:]]/ }}\"';fnm='\"${{FNM_MULTISHELL_PATH:+${{FNM_MULTISHELL_PATH:A:h:t}}}}\"';fnmdir='\"${{FNM_DIR//[[:cntrl:]]/ }}\"';cwd='\"${{PWD//[[:cntrl:]]/ }}\"$'\\a' }}\n  \
            autoload -Uz add-zsh-hook\n  \
            add-zsh-hook preexec _mer_preexec\n  \
            add-zsh-hook precmd _mer_precmd\n\
@@ -78,6 +79,8 @@ mod tests {
         assert!(script.contains("add-zsh-hook precmd"));
         assert!(script.contains("mer:ctx:node="));
         assert!(script.contains("${NVM_BIN:+${NVM_BIN:h:t}}"));
+        assert!(script.contains("${FNM_MULTISHELL_PATH:+${FNM_MULTISHELL_PATH:A:h:t}}"));
+        assert!(script.contains(";fnmdir="));
         assert!(!script.contains("$(") && !script.contains('`'), "no command substitution");
     }
 

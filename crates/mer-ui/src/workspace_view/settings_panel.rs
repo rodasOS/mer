@@ -10,6 +10,7 @@ use gpui::{
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, SharedString, Stateful,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px, relative,
 };
+use mer_agents::NodeManager;
 use mer_config::{Config, SidebarSide};
 
 mod performance;
@@ -459,6 +460,18 @@ impl WorkspaceView {
                 },
             ))
         });
+        let managers =
+            [NodeManager::Fnm, NodeManager::Nvm].into_iter().enumerate().map(|(index, manager)| {
+                pill(
+                    ui,
+                    ("node-manager", index),
+                    manager.command().to_owned(),
+                    config.terminal.node_manager == manager,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    this.update_config(cx, move |c| c.terminal.node_manager = manager);
+                }))
+            });
         vec![
             setting_row(
                 ui,
@@ -472,6 +485,13 @@ impl WorkspaceView {
                     .max_w(px(380.0))
                     .children(pills)
                     .into_any_element(),
+            ),
+            setting_row(
+                ui,
+                "Node version manager",
+                "Which one the node chip and its list follow, and which command they type. \
+                 Applies from the next prompt of each terminal. No cost: mer only reads folders",
+                div().flex().flex_row().gap_2().children(managers).into_any_element(),
             ),
             setting_row(
                 ui,

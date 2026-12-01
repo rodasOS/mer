@@ -110,7 +110,7 @@ impl WorkspaceView {
                 "Node version the project asks for",
                 "Colors the node chip and marks the version in the list when .nvmrc or \
                  .node-version says otherwise. Cost: a few small file reads, once per folder or \
-                 branch, in the background; it never runs nvm. Needs the chips",
+                 branch, in the background; it never runs nvm or fnm. Needs the chips",
                 self.toggle(
                     ui,
                     "node-version-hint",
