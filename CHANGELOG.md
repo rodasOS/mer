@@ -6,6 +6,10 @@ usa versionado semántico mientras no llegue a 1.0, las versiones `0.x` pueden c
 ## [Sin publicar]
 
 ### Añadido
+- **Soporte para fnm** en el chip de node y su lista, y **gestor por defecto**. Ajustes → Terminal →
+  *Node version manager* (`terminal.node_manager = "fnm" | "nvm"`) elige cuál seguir; elegir escribe
+  `fnm use …` o `nvm use …`. Sin costo nuevo: el prompt manda una expansión más de zsh y `mer` solo
+  lee carpetas (ADR 0010). Quien use nvm debe elegirlo una vez; el cambio se nota en el siguiente prompt.
 - **× en cada terminal suelta del sidebar**: sutil (tenue, más visible en la fila activa y al pasar
   el mouse) y cierra la terminal con un solo clic. Si aún corre un programa, pide confirmar antes.
 - **Terminales sueltas**: se pueden usar sin crear un espacio. El sidebar lista espacios y terminales

@@ -39,5 +39,5 @@ judged, because only nvm can resolve them. `mer` never runs `nvm` or `node` for 
 - Idle cost is zero. Per prompt: one title, one small background read. Per picker: one process.
 - Only zsh with the integration installed shows chips; other shells show nothing.
 - Shells opened before the integration was updated have no `precmd` hook until restarted.
-- Only nvm is understood for node. Other managers (fnm, volta, asdf) would need their own field.
+- Only fnm and nvm are understood for node (fnm added in [0010](0010-fnm-node-manager.md)); volta and asdf would need their own fields.
 - The command is typed into the history of the shell, as if the user had typed it.

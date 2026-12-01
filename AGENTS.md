@@ -90,7 +90,9 @@ performance) y `docs/adr/` (decisiones 0001–0009).
   (`PaneContext::accepts_commands` + `mer_agents::foreground`, comprobado al abrir y al elegir). No leas
   `/proc` durante el render: la atenuación de los chips usa `pane.program` y `at_prompt`.
   La versión que pide el proyecto (`.nvmrc`, `PaneContext::required_node`/`node_fit`) se lee **perezosa**:
-  solo si cambia `(cwd, rama)`, en el executor de fondo y al abrir el selector; nunca se ejecuta `nvm` ni `node`.
+  solo si cambia `(cwd, rama)`, en el executor de fondo y al abrir el selector; nunca se ejecuta `nvm`, `fnm` ni `node`.
+  El gestor (`terminal.node_manager`, fnm por defecto; ADR 0010) es `mer_agents::NodeManager`: él sabe dónde están las versiones,
+  qué comando escribir y qué parte del informe del prompt usar. No compares con el nombre del gestor suelto.
 - Ajustes (`workspace_view/settings_panel.rs`): un `Section` por panel y un `render_*`; los paneles grandes viven en
   `settings_panel/` (Performance). El panel solo agrupa: las claves de `config.toml` no cambian de tabla.
   Lo opcional que cuesta algo (scrollback, barra, chips, hint de node) va en **Performance**, con su costo en la

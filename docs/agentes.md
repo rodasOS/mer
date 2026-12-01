@@ -79,25 +79,31 @@ El fragmento solo actúa dentro de una terminal de `mer` y no lanza ningún proc
 cada comando manda su texto a `mer` como un título privado (`mer:cmd:…`) que nunca se muestra.
 Es solo para zsh.
 
-La misma integración manda, en cada prompt, la carpeta y la versión de node de nvm (otro título
-privado, `mer:ctx:…`, sin lanzar procesos: se lee `$NVM_BIN`). Con eso `mer` dibuja bajo la
-terminal los chips de **versión de node** y **rama git**. Al pulsar uno se abre una lista con
-buscador; al elegir, `mer` escribe `git switch <rama>` o `nvm use <versión>` en el shell.
+La misma integración manda, en cada prompt, la carpeta y la versión de node de fnm y de nvm (otro
+título privado, `mer:ctx:…`, sin lanzar procesos: se leen `$FNM_MULTISHELL_PATH`, que zsh resuelve
+con `:A`, y `$NVM_BIN`). Con eso `mer` dibuja bajo la terminal los chips de **versión de node** y
+**rama git**. Al pulsar uno se abre una lista con buscador; al elegir, `mer` escribe
+`git switch <rama>` y `fnm use <versión>` o `nvm use <versión>` en el shell.
+
+El gestor se elige en Ajustes → Terminal → *Node version manager* (`terminal.node_manager`,
+`"fnm"` por defecto o `"nvm"`). Las versiones instaladas se leen de `$FNM_DIR/node-versions` (si no
+hay `$FNM_DIR`: `~/.fnm`, `$XDG_DATA_HOME/fnm` o `~/.local/share/fnm`) o de `$NVM_DIR/versions/node`.
+El cambio de gestor se nota en el siguiente prompt de cada terminal; no hace falta reiniciarla.
 
 Si el proyecto tiene un `.nvmrc` (o `.node-version`), el chip de node lo compara con la versión
 activa: **verde con ✓** si coinciden, **ámbar** (`v24.15.0 → v18.20.4`) si difieren y **rojo** si la
-versión pedida no está instalada (el tooltip dice qué `nvm install` falta). En la lista, la versión
+versión pedida no está instalada (el tooltip dice qué `fnm install` o `nvm install` falta). En la lista, la versión
 pedida lleva la etiqueta `.nvmrc` y el cursor empieza en ella. Se lee de forma perezosa: solo
-cuando cambia la carpeta o la rama, en segundo plano, sin ejecutar `nvm` ni `node`, y puede
+cuando cambia la carpeta o la rama, en segundo plano, sin ejecutar `fnm`, `nvm` ni `node`, y puede
 apagarse con `terminal.node_version_hint`. Los alias (`lts/*`, `node`) se muestran pero no se
-juzgan, porque solo `nvm` sabe resolverlos.
+juzgan, porque solo el gestor sabe resolverlos.
 
 Eso solo ocurre si el shell está esperando en el prompt **y** no hay otro programa en primer plano:
 si corre un agente, un editor o un servidor, el chip se atenúa y no hace nada, así que `mer` nunca
 manda teclas a un programa en ejecución ni mata ningún proceso. Un servidor que corra en *otra*
 pestaña sobre el mismo repositorio sí verá cambiar los archivos, igual que si cambiaras de rama a
 mano. Los shells que ya estaban abiertos al actualizar `mer` no tienen el hook de prompt hasta
-reiniciarlos. Solo se entiende nvm (no fnm, volta ni asdf).
+reiniciarlos. Solo se entienden fnm y nvm (no volta ni asdf).
 
 ## Qué ves
 
