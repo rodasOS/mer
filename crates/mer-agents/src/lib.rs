@@ -26,4 +26,4 @@ pub use process::{
 };
 pub use registry::{AgentRegistry, AgentRule};
 pub use shell::{ZSHRC_LINE, command_input, patch_zshrc, zsh_init_script};
-pub use state::{AgentKey, AgentStatus, HookKind, reports_turn_start};
+pub use state::{AgentKey, AgentStatus, HookKind, StatusMark, reports_turn_start};
