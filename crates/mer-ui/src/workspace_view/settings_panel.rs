@@ -3,18 +3,23 @@
 
 #![allow(clippy::unused_self)] // the builders are methods so call sites read uniformly
 
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, BorrowAppContext as _, ClickEvent, Context, Div, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px, relative,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _,
+    px, relative,
 };
 use mer_agents::NodeManager;
 use mer_config::{Config, SidebarSide};
 
+mod nav;
 mod performance;
 
+use self::nav::{Command, Input, Key, PanelNav, choice_after, switch_flips};
 use super::WorkspaceView;
 use crate::actions::ACTION_NAMES;
 use crate::settings::{self, AppSettings, Zoom, next_ui_scale};
@@ -75,15 +80,71 @@ pub(super) struct HookPlan {
     summary: Vec<String>,
 }
 
-#[derive(Debug, Default)]
+/// What a control does when the keyboard reaches it. The same closure serves the mouse.
+type SlotAction = Rc<dyn Fn(&mut WorkspaceView, Input, &mut Context<WorkspaceView>)>;
+
+/// A control the keyboard can reach, registered while the section is drawn.
+struct Slot {
+    /// Index of the card child (row) that holds it, so the card can scroll it into view.
+    row: usize,
+    action: SlotAction,
+}
+
+impl std::fmt::Debug for Slot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Slot").field("row", &self.row).finish_non_exhaustive()
+    }
+}
+
+/// A slot whose row is not known yet: `row` claims it right after its control is built.
+const UNCLAIMED: usize = usize::MAX;
+
+#[derive(Debug)]
 pub(super) struct SettingsState {
     pub open: bool,
-    section: Section,
+    /// Keyboard focus: section bar or control, and which one. The section is `nav.section()`.
+    nav: Cell<PanelNav>,
+    /// The controls of the active section, in order, as of the last frame.
+    slots: RefCell<Vec<Slot>>,
+    /// Children of the card drawn so far this frame.
+    rows_seen: Cell<usize>,
+    /// Scroll of the card with the rows and of the strip of sections (narrow windows).
+    content_scroll: ScrollHandle,
+    nav_scroll: ScrollHandle,
     plan: Option<HookPlan>,
     message: Option<String>,
     /// Whether the KDE window rule that remembers the position is installed. Read when the
     /// panel opens, not on every frame.
     pub remember_position: bool,
+}
+
+impl Default for SettingsState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            nav: Cell::new(PanelNav::new(Section::ALL.len())),
+            slots: RefCell::new(Vec::new()),
+            rows_seen: Cell::new(0),
+            content_scroll: ScrollHandle::new(),
+            nav_scroll: ScrollHandle::new(),
+            plan: None,
+            message: None,
+            remember_position: false,
+        }
+    }
+}
+
+impl SettingsState {
+    fn section(&self) -> Section {
+        Section::ALL[self.nav.get().section()]
+    }
+
+    fn with_nav<R>(&self, edit: impl FnOnce(&mut PanelNav) -> R) -> R {
+        let mut nav = self.nav.get();
+        let result = edit(&mut nav);
+        self.nav.set(nav);
+        result
+    }
 }
 
 /// An edit applied to the config by a button.
@@ -148,15 +209,27 @@ struct Ui {
     base: Hsla,
     /// Soft line for cards and separators.
     hairline: Hsla,
+    /// Keyboard focus ring (`Palette::focus_ring`).
+    ring: Hsla,
+    /// The control the keyboard sits on, when its ring is shown.
+    focus: Option<usize>,
     /// Interface scale, for the lengths in pixels.
     scale: f32,
     /// The window is narrow: rows stack their control under the label.
     narrow: bool,
 }
 
+/// The smallest side of anything clickable, in logical pixels, whatever the interface scale.
+const MIN_TARGET: f32 = 24.0;
+
 impl Ui {
     fn px(self, value: f32) -> gpui::Pixels {
         px(value * self.scale)
+    }
+
+    /// A side of a clickable control: scaled, but never under `MIN_TARGET`.
+    fn target(self, value: f32) -> Pixels {
+        px((value * self.scale).max(MIN_TARGET))
     }
 }
 
@@ -166,7 +239,7 @@ fn small_button(ui: Ui, id: (&'static str, usize), label: &'static str) -> State
         .flex()
         .items_center()
         .justify_center()
-        .size(ui.px(28.0))
+        .size(ui.target(28.0))
         .text_color(ui.text)
         .cursor_pointer()
         .hover(move |button| button.bg(ui.surface))
@@ -178,7 +251,7 @@ fn pill(ui: Ui, id: (&'static str, usize), label: String, selected: bool) -> Sta
         .id(id)
         .flex()
         .items_center()
-        .h(ui.px(28.0))
+        .h(ui.target(28.0))
         .px_3()
         .rounded_lg()
         .cursor_pointer()
@@ -187,7 +260,8 @@ fn pill(ui: Ui, id: (&'static str, usize), label: String, selected: bool) -> Sta
         .child(SharedString::from(label))
 }
 
-fn setting_row(ui: Ui, label: &str, hint: &str, control: AnyElement) -> AnyElement {
+/// `first`: the top of the card is its own border, so the first row draws no separator.
+fn setting_row(ui: Ui, label: &str, hint: &str, control: AnyElement, first: bool) -> AnyElement {
     div()
         .flex()
         .flex_row()
@@ -195,7 +269,7 @@ fn setting_row(ui: Ui, label: &str, hint: &str, control: AnyElement) -> AnyEleme
         .justify_between()
         .gap_4()
         .py_3()
-        .border_b_1()
+        .when(!first, Styled::border_t_1)
         .border_color(ui.hairline)
         // In a narrow window the control goes under its label instead of squeezing it.
         .when(ui.narrow, |row| row.flex_col().items_start().gap_2())
@@ -234,18 +308,192 @@ impl WorkspaceView {
         self.settings.open = false;
         self.settings.plan = None;
         self.settings.message = None;
+        self.settings.with_nav(PanelNav::reset);
         self.focus_active(cx);
         cx.notify();
     }
 
     fn on_settings_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        if event.keystroke.key == "escape" {
+        let name = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+        if name == "escape" {
             if self.settings.plan.take().is_some() {
                 cx.notify();
             } else {
                 self.close_settings(cx);
             }
+            return;
         }
+        if mods.control && name == "tab" {
+            self.settings_cycle_section(!mods.shift, cx);
+            return;
+        }
+        if mods.control || mods.alt || mods.platform {
+            return;
+        }
+        let Some(key) = Key::from_name(name, mods.shift) else { return };
+        match self.settings.with_nav(|nav| nav.press(key)) {
+            Command::Redraw => {}
+            Command::Section(_) => self.section_changed(),
+            Command::Activate(index) => self.run_slot(index, Input::Activate, cx),
+            Command::Adjust(index, adjust) => self.run_slot(index, Input::Adjust(adjust), cx),
+        }
+        self.scroll_to_focus();
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Ctrl+Tab and Ctrl+Shift+Tab: the next or previous section, wrapping. False if the panel
+    /// is closed (the caller then cycles tabs as usual). `workspace_view.rs` calls this from its
+    /// `Cmd::NextTab` / `Cmd::PrevTab` handlers, because the shortcut is a global action that
+    /// would otherwise run before the panel sees the key.
+    pub(super) fn settings_cycle_section(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        if !self.settings.open {
+            return false;
+        }
+        self.settings.with_nav(|nav| {
+            nav.cycle_section(forward);
+            nav.show_ring();
+        });
+        self.section_changed();
+        self.scroll_to_focus();
+        cx.notify();
+        true
+    }
+
+    /// Whatever belonged to the previous section is dropped; the new one starts at its top.
+    fn section_changed(&mut self) {
+        self.settings.plan = None;
+        self.settings.message = None;
+        self.settings.nav_scroll.scroll_to_item(self.settings.nav.get().section());
+        self.settings.content_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+    }
+
+    /// Runs the control `index` of the section as the last frame drew it.
+    fn run_slot(&mut self, index: usize, input: Input, cx: &mut Context<Self>) {
+        let action = self.settings.slots.borrow().get(index).map(|slot| slot.action.clone());
+        if let Some(action) = action {
+            action(self, input, cx);
+        }
+    }
+
+    /// Brings the focused control into view on the next frame (or the top, on the section bar).
+    fn scroll_to_focus(&self) {
+        let nav = self.settings.nav.get();
+        match nav.current_control() {
+            Some(index) => {
+                if let Some(slot) = self.settings.slots.borrow().get(index) {
+                    self.settings.content_scroll.scroll_to_item(slot.row);
+                }
+            }
+            None => self.settings.content_scroll.set_offset(gpui::point(px(0.0), px(0.0))),
+        }
+    }
+
+    /// Records a control the keyboard can reach and returns its place in the section.
+    fn register(&self, action: impl Fn(&mut Self, Input, &mut Context<Self>) + 'static) -> usize {
+        let mut slots = self.settings.slots.borrow_mut();
+        slots.push(Slot { row: UNCLAIMED, action: Rc::new(action) });
+        slots.len() - 1
+    }
+
+    /// Counts one more child of the card and gives it the controls built since the last one.
+    /// Returns its index.
+    fn claim_row(&self) -> usize {
+        let row = self.settings.rows_seen.get();
+        self.settings.rows_seen.set(row + 1);
+        for slot in
+            self.settings.slots.borrow_mut().iter_mut().rev().take_while(|s| s.row == UNCLAIMED)
+        {
+            slot.row = row;
+        }
+        row
+    }
+
+    /// A setting row: label, hint and its control. Call it with the control built inline, so
+    /// the controls are registered before the row claims them.
+    fn row(&self, ui: Ui, label: &str, hint: &str, control: AnyElement) -> AnyElement {
+        let first = self.claim_row() == 0;
+        setting_row(ui, label, hint, control, first)
+    }
+
+    /// The keyboard focus ring: a 2 px border that is transparent unless `index` has focus, so
+    /// the layout never moves.
+    fn ring(&self, ui: Ui, index: usize, full: bool, child: impl IntoElement) -> Div {
+        div()
+            .flex()
+            .flex_none()
+            .border_2()
+            .when(full, Styled::rounded_full)
+            .when(!full, Styled::rounded_lg)
+            .border_color(if ui.focus == Some(index) {
+                ui.ring
+            } else {
+                gpui::hsla(0.0, 0.0, 0.0, 0.0)
+            })
+            .child(child)
+    }
+
+    /// A group of exclusive options (pills). Left and Right move the choice, Space the next.
+    fn choice(
+        &self,
+        ui: Ui,
+        name: &'static str,
+        options: Vec<String>,
+        selected: Option<usize>,
+        apply: impl Fn(&mut Self, usize, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let apply = Rc::new(apply);
+        let len = options.len();
+        let index = {
+            let apply = Rc::clone(&apply);
+            self.register(move |this, input, cx| {
+                if let Some(next) = choice_after(selected, len, input) {
+                    apply(this, next, cx);
+                }
+            })
+        };
+        let pills = options.into_iter().enumerate().map(|(position, label)| {
+            let apply = Rc::clone(&apply);
+            pill(ui, (name, position), label, selected == Some(position)).on_click(
+                cx.listener(move |this, _: &ClickEvent, _window, cx| apply(this, position, cx)),
+            )
+        });
+        // The ring's wrapper gets the full width, so the pills know where to wrap and the row's
+        // height counts every line.
+        self.ring(
+            ui,
+            index,
+            false,
+            div().flex().flex_row().flex_wrap().w_full().min_w_0().gap_2().children(pills),
+        )
+        .w_full()
+        .min_w_0()
+    }
+
+    /// A push button. Space and Enter press it.
+    fn button(
+        &self,
+        ui: Ui,
+        name: &'static str,
+        label: &str,
+        primary: bool,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let action = Rc::new(action);
+        let index = {
+            let action = Rc::clone(&action);
+            self.register(move |this, input, cx| {
+                if input == Input::Activate {
+                    action(this, cx);
+                }
+            })
+        };
+        let button = pill(ui, (name, 0), label.to_owned(), primary)
+            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| action(this, cx)));
+        self.ring(ui, index, false, button)
     }
 
     fn toggle(
@@ -259,7 +507,8 @@ impl WorkspaceView {
         self.switch(ui, name, on, move |this, cx| this.update_config(cx, flip), cx)
     }
 
-    /// A pill switch that runs any action when clicked.
+    /// A pill switch that runs any action when clicked. Space and Enter flip it; Left turns it
+    /// off and Right turns it on.
     fn switch(
         &self,
         ui: Ui,
@@ -268,10 +517,21 @@ impl WorkspaceView {
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        div()
+        let action = Rc::new(action);
+        let index = {
+            let action = Rc::clone(&action);
+            self.register(move |this, input, cx| {
+                if switch_flips(on, input) {
+                    action(this, cx);
+                }
+            })
+        };
+        let track = div()
             .id((name, 0_usize))
             .w(ui.px(42.0))
-            .h(ui.px(24.0))
+            .h(ui.target(24.0))
+            // 3 px is the inset of the 18 px knob in the 24 px track: switch geometry, not a
+            // spacing step.
             .p(ui.px(3.0))
             .flex()
             .items_center()
@@ -280,8 +540,8 @@ impl WorkspaceView {
             .bg(if on { ui.accent } else { ui.surface })
             .when(on, Styled::justify_end)
             .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| action(this, cx)))
-            .child(div().size(ui.px(18.0)).rounded_full().bg(if on { ui.base } else { ui.dim }))
-            .into_any_element()
+            .child(div().size(ui.px(18.0)).rounded_full().bg(if on { ui.base } else { ui.dim }));
+        self.ring(ui, index, true, track).into_any_element()
     }
 
     /// A segmented control: minus, the value, plus.
@@ -293,11 +553,17 @@ impl WorkspaceView {
         (minus, plus): (ConfigEdit, ConfigEdit),
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        div()
+        // Left and Right on the keyboard are the minus and plus buttons.
+        let index = self.register(move |this, input, cx| match input {
+            Input::Activate => {}
+            Input::Adjust(nav::Adjust::Less) => this.update_config(cx, minus),
+            Input::Adjust(nav::Adjust::More) => this.update_config(cx, plus),
+        });
+        let control = div()
             .flex()
             .flex_row()
             .items_center()
-            .h(ui.px(28.0))
+            .h(ui.target(28.0))
             .rounded_lg()
             .border_1()
             .border_color(ui.hairline)
@@ -319,8 +585,8 @@ impl WorkspaceView {
             )
             .child(small_button(ui, (name, 1), "+").on_click(
                 cx.listener(move |this, _: &ClickEvent, _window, cx| this.update_config(cx, plus)),
-            ))
-            .into_any_element()
+            ));
+        self.ring(ui, index, false, control).into_any_element()
     }
 
     fn render_appearance(
@@ -332,30 +598,31 @@ impl WorkspaceView {
         let themes: Vec<String> =
             cx.global::<AppSettings>().themes.iter().map(|theme| theme.name.clone()).collect();
         let active = cx.global::<AppSettings>().theme_name().to_owned();
-        let theme_pills = themes.into_iter().enumerate().map(|(index, name)| {
-            let selected = name == active;
-            pill(ui, ("theme", index), name.clone(), selected).on_click(cx.listener(
-                move |this, _: &ClickEvent, _window, cx| {
-                    let name = name.clone();
-                    this.update_config(cx, move |config| config.appearance.theme = name);
+        let selected = themes.iter().position(|name| *name == active);
+        let theme_names = themes.clone();
+        let theme_pills = self
+            .choice(
+                ui,
+                "theme",
+                themes,
+                selected,
+                move |this, position, cx| {
+                    if let Some(name) = theme_names.get(position).cloned() {
+                        this.update_config(cx, move |config| config.appearance.theme = name);
+                    }
                 },
-            ))
-        });
+                cx,
+            )
+            .max_w(px(380.0))
+            .into_any_element();
         vec![
-            setting_row(
+            self.row(
                 ui,
                 "Theme",
                 "Add your own in ~/.config/mer/themes/*.toml",
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap_2()
-                    .max_w(px(380.0))
-                    .children(theme_pills)
-                    .into_any_element(),
+                theme_pills,
             ),
-            setting_row(
+            self.row(
                 ui,
                 "Interface size",
                 "Sidebar, tabs, menus and dialogs, not the terminal text. Ctrl+Alt+= and Ctrl+Alt+-",
@@ -374,53 +641,30 @@ impl WorkspaceView {
                     cx,
                 ),
             ),
-            setting_row(
+            self.row(
                 ui,
                 "Interface font",
                 "Edit `ui_font` in config.toml",
                 read_only(ui, &config.appearance.ui_font),
             ),
-            setting_row(
+            self.row(
                 ui,
                 "Sidebar side",
                 "Which side of the window the spaces sidebar is on",
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .child(
-                        pill(
-                            ui,
-                            ("sidebar-side", 0),
-                            "Left".to_owned(),
-                            config.appearance.sidebar_side == SidebarSide::Left,
-                        )
-                        .on_click(cx.listener(
-                            |this, _: &ClickEvent, _window, cx| {
-                                this.update_config(cx, |c| {
-                                    c.appearance.sidebar_side = SidebarSide::Left;
-                                });
-                            },
-                        )),
-                    )
-                    .child(
-                        pill(
-                            ui,
-                            ("sidebar-side", 1),
-                            "Right".to_owned(),
-                            config.appearance.sidebar_side == SidebarSide::Right,
-                        )
-                        .on_click(cx.listener(
-                            |this, _: &ClickEvent, _window, cx| {
-                                this.update_config(cx, |c| {
-                                    c.appearance.sidebar_side = SidebarSide::Right;
-                                });
-                            },
-                        )),
-                    )
-                    .into_any_element(),
+                self.choice(
+                    ui,
+                    "sidebar-side",
+                    vec!["Left".to_owned(), "Right".to_owned()],
+                    Some(usize::from(config.appearance.sidebar_side == SidebarSide::Right)),
+                    |this, position, cx| {
+                        let side = if position == 0 { SidebarSide::Left } else { SidebarSide::Right };
+                        this.update_config(cx, move |c| c.appearance.sidebar_side = side);
+                    },
+                    cx,
+                )
+                .into_any_element(),
             ),
-            setting_row(
+            self.row(
                 ui,
                 "Remember window position",
                 "KDE reopens the window where you left it (adds a rule to kwinrulesrc)",
@@ -450,56 +694,62 @@ impl WorkspaceView {
     fn render_terminal(&self, ui: Ui, config: &Config, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut choices: Vec<Option<String>> = vec![None];
         choices.extend(installed_shells().into_iter().map(Some));
-        let pills = choices.into_iter().enumerate().map(|(index, choice)| {
-            let selected = choice == config.terminal.shell;
-            let label = choice.as_deref().map_or_else(|| "Auto".to_owned(), str::to_owned);
-            pill(ui, ("shell", index), label, selected).on_click(cx.listener(
-                move |this, _: &ClickEvent, _window, cx| {
-                    let choice = choice.clone();
-                    this.update_config(cx, move |config| config.terminal.shell = choice);
+        let labels = choices
+            .iter()
+            .map(|choice| choice.as_deref().map_or_else(|| "Auto".to_owned(), str::to_owned))
+            .collect();
+        let selected = choices.iter().position(|choice| *choice == config.terminal.shell);
+        let shell_pills = self
+            .choice(
+                ui,
+                "shell",
+                labels,
+                selected,
+                move |this, position, cx| {
+                    if let Some(choice) = choices.get(position).cloned() {
+                        this.update_config(cx, move |config| config.terminal.shell = choice);
+                    }
                 },
-            ))
-        });
-        let managers =
-            [NodeManager::Fnm, NodeManager::Nvm].into_iter().enumerate().map(|(index, manager)| {
-                pill(
-                    ui,
-                    ("node-manager", index),
-                    manager.command().to_owned(),
-                    config.terminal.node_manager == manager,
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.update_config(cx, move |c| c.terminal.node_manager = manager);
-                }))
-            });
+                cx,
+            )
+            .max_w(px(380.0))
+            .into_any_element();
+        let managers = [NodeManager::Fnm, NodeManager::Nvm];
+        let manager_pills = self
+            .choice(
+                ui,
+                "node-manager",
+                managers.iter().map(|manager| manager.command().to_owned()).collect(),
+                managers.iter().position(|manager| *manager == config.terminal.node_manager),
+                move |this, position, cx| {
+                    if let Some(manager) = managers.get(position).copied() {
+                        this.update_config(cx, move |c| c.terminal.node_manager = manager);
+                    }
+                },
+                cx,
+            )
+            .into_any_element();
         vec![
-            setting_row(
+            self.row(
                 ui,
                 "Shell",
                 "Applies to terminals opened from now on. Auto prefers zsh when installed",
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap_2()
-                    .max_w(px(380.0))
-                    .children(pills)
-                    .into_any_element(),
+                shell_pills,
             ),
-            setting_row(
+            self.row(
                 ui,
                 "Node version manager",
                 "Which one the node chip and its list follow, and which command they type. \
                  Applies from the next prompt of each terminal. No cost: mer only reads folders",
-                div().flex().flex_row().gap_2().children(managers).into_any_element(),
+                manager_pills,
             ),
-            setting_row(
+            self.row(
                 ui,
                 "Terminal font",
                 "Edit `font_family` in config.toml",
                 read_only(ui, &config.appearance.font_family),
             ),
-            setting_row(
+            self.row(
                 ui,
                 "Font size",
                 "Terminal text, in points",
@@ -511,7 +761,7 @@ impl WorkspaceView {
                     cx,
                 ),
             ),
-            setting_row(
+            self.row(
                 ui,
                 "Line height",
                 "Multiplier of the font size",
@@ -539,7 +789,7 @@ impl WorkspaceView {
         let minutes = config.spaces.auto_sleep_minutes;
         let value = if minutes == 0 { "Off".to_owned() } else { format!("{minutes} min") };
         vec![
-            setting_row(
+            self.row(
                 ui,
                 "Auto-sleep",
                 "Put a space to sleep after this long without visiting it (never while something runs)",
@@ -551,7 +801,7 @@ impl WorkspaceView {
                     cx,
                 ),
             ),
-            setting_row(
+            self.row(
                 ui,
                 "Restore history",
                 "Show each terminal's previous output when a space wakes up",
@@ -563,7 +813,7 @@ impl WorkspaceView {
                     cx,
                 ),
             ),
-            setting_row(
+            self.row(
                 ui,
                 "Keep running when the window closes",
                 "Terminals and agents keep working in the background. Run `mer` to bring the window back, or Ctrl+Shift+Q to quit for good",
@@ -581,12 +831,17 @@ impl WorkspaceView {
     #[allow(clippy::too_many_lines)] // one row per setting
     fn render_agents(&self, ui: Ui, config: &Config, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let hook_button = |name: &'static str, target: HookTarget, cx: &mut Context<Self>| {
-            pill(ui, (name, 0), "Preview install…".to_owned(), false).on_click(
-                cx.listener(move |this, _: &ClickEvent, _window, cx| this.plan_hooks(target, cx)),
+            self.button(
+                ui,
+                name,
+                "Preview install…",
+                false,
+                move |this, cx| this.plan_hooks(target, cx),
+                cx,
             )
         };
         let mut rows = vec![
-            setting_row(
+            self.row(
                 ui,
                 "Notifications",
                 "Desktop notification when an agent needs you or finishes while mer is not in front",
@@ -598,7 +853,7 @@ impl WorkspaceView {
                     cx,
                 ),
             ),
-            setting_row(
+            self.row(
                 ui,
                 "Sounds",
                 "A short sound when an agent needs you or finishes, at the volume shown (silent during Do not disturb). Pick the sounds with sound_waiting and sound_done in config.toml",
@@ -607,10 +862,13 @@ impl WorkspaceView {
                     .flex_row()
                     .items_center()
                     .gap_3()
-                    .child(pill(ui, ("sound-test", 0), "Test".to_owned(), false).on_click(
-                        cx.listener(|this, _: &ClickEvent, _window, cx| {
-                            this.play_attention_sound(mer_agents::AgentStatus::Waiting, cx);
-                        }),
+                    .child(self.button(
+                        ui,
+                        "sound-test",
+                        "Test",
+                        false,
+                        |this, cx| this.play_attention_sound(mer_agents::AgentStatus::Waiting, cx),
+                        cx,
                     ))
                     .child(self.stepper(
                         ui,
@@ -628,7 +886,7 @@ impl WorkspaceView {
                     ))
                     .into_any_element(),
             ),
-            setting_row(
+            self.row(
                 ui,
                 "Long command alert",
                 "Notify (and play the finished sound) when a command that ran this long ends while you are looking elsewhere. Editors, pagers, shells and agents never count",
@@ -640,7 +898,7 @@ impl WorkspaceView {
                     cx,
                 ),
             ),
-            setting_row(
+            self.row(
                 ui,
                 "Resume on wake",
                 "Re-open the agent's session when a space wakes up (Claude Code only)",
@@ -652,19 +910,19 @@ impl WorkspaceView {
                     cx,
                 ),
             ),
-            setting_row(
+            self.row(
                 ui,
                 "Claude Code hooks",
                 "Lets mer know when Claude is working, waiting or done",
                 hook_button("hooks-claude", HookTarget::Claude, cx).into_any_element(),
             ),
-            setting_row(
+            self.row(
                 ui,
                 "Codex notifications",
                 "Lets mer know when Codex finishes a turn",
                 hook_button("hooks-codex", HookTarget::Codex, cx).into_any_element(),
             ),
-            setting_row(
+            self.row(
                 ui,
                 "Shell integration (zsh)",
                 "Tabs show the exact command you ran (`ionic serve`) instead of only the program's own name. Adds one line to ~/.zshrc; it does nothing outside mer",
@@ -675,6 +933,7 @@ impl WorkspaceView {
             rows.push(self.render_plan(ui, plan, cx));
         }
         if let Some(message) = &self.settings.message {
+            self.claim_row();
             rows.push(
                 div()
                     .py_2()
@@ -690,21 +949,22 @@ impl WorkspaceView {
         let lines = plan.summary.iter().map(|line| {
             div().text_xs().text_color(ui.text).child(SharedString::from(line.clone()))
         });
-        let buttons = div()
-            .flex()
-            .flex_row()
-            .gap_2()
-            .when(plan.changed, |row| {
-                row.child(pill(ui, ("plan-apply", 0), "Apply".to_owned(), true).on_click(
-                    cx.listener(|this, _: &ClickEvent, _window, cx| this.apply_hooks(cx)),
-                ))
-            })
-            .child(pill(ui, ("plan-cancel", 0), "Cancel".to_owned(), false).on_click(cx.listener(
-                |this, _: &ClickEvent, _window, cx| {
-                    this.settings.plan = None;
-                    cx.notify();
-                },
-            )));
+        let apply = plan
+            .changed
+            .then(|| self.button(ui, "plan-apply", "Apply", true, Self::apply_hooks, cx));
+        let cancel = self.button(
+            ui,
+            "plan-cancel",
+            "Cancel",
+            false,
+            |this, cx| {
+                this.settings.plan = None;
+                cx.notify();
+            },
+            cx,
+        );
+        let buttons = div().flex().flex_row().gap_2().children(apply).child(cancel);
+        self.claim_row();
         div()
             .flex()
             .flex_col()
@@ -781,10 +1041,64 @@ impl WorkspaceView {
     pub(super) fn open_settings_section(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
         let Some(section) = Section::from_name(name) else { return false };
         self.open_settings(cx);
-        self.settings.section = section;
-        self.settings.plan = None;
-        self.settings.message = None;
+        let index = Section::ALL.iter().position(|item| *item == section).unwrap_or(0);
+        self.settings.with_nav(|nav| nav.select_section(index));
+        self.section_changed();
         true
+    }
+
+    /// The section bar: a column on the left, or a strip on top in a narrow window.
+    fn render_section_nav(&self, ui: Ui, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+        let chrome = &self.palette.chrome;
+        let nav = self.settings.nav.get();
+        let section = self.settings.section();
+        let ring_here = nav.ring_on_sections();
+        let narrow = ui.narrow;
+        let surface = ui.surface;
+        Section::ALL
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let item = *item;
+                let selected = item == section;
+                div()
+                    .id(("settings-nav", index))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(ui.target(32.0))
+                    .px_3()
+                    .rounded_lg()
+                    .border_2()
+                    .border_color(if ring_here && selected {
+                        ui.ring
+                    } else {
+                        gpui::hsla(0.0, 0.0, 0.0, 0.0)
+                    })
+                    .cursor_pointer()
+                    .text_color(if selected { ui.text } else { ui.dim })
+                    .when(selected, |row| row.bg(chrome.surface))
+                    .hover(move |row| row.bg(surface))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        this.settings.with_nav(|nav| {
+                            nav.select_section(index);
+                            nav.hide_ring();
+                        });
+                        this.section_changed();
+                        cx.notify();
+                    }))
+                    // The side nav marks the section with a bar; the strip with its background.
+                    .when(!narrow, |row| {
+                        row.child(
+                            div().w(ui.px(3.0)).h(ui.px(16.0)).flex_none().rounded_full().bg(
+                                if selected { ui.accent } else { gpui::hsla(0.0, 0.0, 0.0, 0.0) },
+                            ),
+                        )
+                    })
+                    .child(item.label())
+            })
+            .collect()
     }
 
     /// The overlay, when the panel is open.
@@ -793,6 +1107,10 @@ impl WorkspaceView {
         if !self.settings.open {
             return None;
         }
+        // The controls are registered again, in order, while the section is drawn.
+        self.settings.slots.borrow_mut().clear();
+        self.settings.rows_seen.set(0);
+
         let chrome = &self.palette.chrome;
         let ui = Ui {
             surface: chrome.surface,
@@ -801,55 +1119,47 @@ impl WorkspaceView {
             accent: chrome.accent,
             base: self.palette.background,
             hairline: self.palette.hairline(),
+            ring: self.palette.focus_ring(),
+            focus: self.settings.nav.get().ring_on_control(),
             scale: self.ui_scale,
             narrow: self.is_narrow(),
         };
         let config = cx.global::<AppSettings>().config.clone();
-        let section = self.settings.section;
-
+        let section = self.settings.section();
         let narrow = ui.narrow;
-        let nav = Section::ALL
-            .iter()
-            .enumerate()
-            .map(|(index, item)| {
-                let item = *item;
-                div()
-                    .id(("settings-nav", index))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .h(ui.px(32.0))
-                    .px_3()
-                    .rounded_lg()
-                    .cursor_pointer()
-                    .text_color(if item == section { ui.text } else { ui.dim })
-                    .when(item == section, |row| row.bg(ui.surface))
-                    .hover(move |row| row.bg(ui.surface))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                        this.settings.section = item;
-                        this.settings.plan = None;
-                        this.settings.message = None;
-                        cx.notify();
-                    }))
-                    // The side nav marks the section with a bar; the strip with its background.
-                    .when(!narrow, |row| {
-                        row.child(div().w(ui.px(3.0)).h(ui.px(16.0)).flex_none().rounded_full().bg(
-                            if item == section {
-                                ui.accent
-                            } else {
-                                gpui::hsla(0.0, 0.0, 0.0, 0.0)
-                            },
-                        ))
-                    })
-                    .child(item.label())
-            })
-            .collect::<Vec<_>>();
 
-        // Wide: a column on the left. Narrow: a strip on top that scrolls sideways.
-        let nav_panel = if narrow {
-            div()
+        let close = div()
+            .id("settings-close")
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(ui.target(32.0))
+            .rounded_lg()
+            .cursor_pointer()
+            .text_color(ui.dim)
+            .hover(move |button| button.bg(ui.surface).text_color(ui.text))
+            .tooltip(crate::tooltip::tip(&self.palette, "Close settings", ["Esc".to_owned()]))
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.close_settings(cx)))
+            .child("×");
+
+        let nav = self.render_section_nav(ui, cx);
+        // Wide: a column on the left. Narrow: one bar on top, the sections scrolling sideways
+        // and the close button always in reach at its end (it replaces the title row, which
+        // gives the rows that height back).
+        let (nav_panel, close) = if narrow {
+            let strip = div()
                 .id("settings-nav-strip")
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .overflow_x_scroll()
+                .track_scroll(&self.settings.nav_scroll)
+                .children(nav);
+            let bar = div()
                 .w_full()
                 .flex_none()
                 .flex()
@@ -858,13 +1168,14 @@ impl WorkspaceView {
                 .gap_1()
                 .px_2()
                 .py_1()
-                .overflow_x_scroll()
                 .bg(chrome.sidebar)
                 .border_b_1()
                 .border_color(ui.hairline)
-                .children(nav)
+                .child(strip)
+                .child(close);
+            (bar.into_any_element(), None)
         } else {
-            div()
+            let column = div()
                 .id("settings-nav-column")
                 .w(ui.px(190.0))
                 .h_full()
@@ -878,7 +1189,8 @@ impl WorkspaceView {
                 .border_r_1()
                 .border_color(ui.hairline)
                 .child(div().px_3().py_1().text_xs().text_color(ui.dim).child("SETTINGS"))
-                .children(nav)
+                .children(nav);
+            (column.into_any_element(), Some(close))
         };
 
         let rows = match section {
@@ -889,21 +1201,24 @@ impl WorkspaceView {
             Section::Performance => self.render_performance(ui, &config, cx),
             Section::Shortcuts => self.render_shortcuts(ui, &config),
         };
+        let controls = self.settings.slots.borrow().len();
+        self.settings.with_nav(|nav| nav.set_controls(controls));
 
-        let close = div()
-            .id("settings-close")
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(ui.px(32.0))
-            .rounded_lg()
-            .cursor_pointer()
-            .text_color(ui.dim)
-            .hover(move |button| button.bg(ui.surface).text_color(ui.text))
-            .tooltip(crate::tooltip::tip(&self.palette, "Close settings", ["Esc".to_owned()]))
-            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.close_settings(cx)))
-            .child("×");
+        // The title and the close button stay put (wide windows); only the rows scroll.
+        let header = close.map(|close| {
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_5()
+                .pt_4()
+                .pb_2()
+                .child(div().text_lg().text_color(ui.text).child(section.label()))
+                .child(close)
+        });
 
         Some(
             div()
@@ -931,7 +1246,15 @@ impl WorkspaceView {
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                             this.on_settings_key(event, cx);
                         }))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                // A click is not keyboard use: the ring goes away.
+                                this.settings.with_nav(PanelNav::hide_ring);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
                         // Its natural size, never more than the window leaves it.
                         .w(ui.px(860.0))
                         .h(ui.px(560.0))
@@ -954,45 +1277,37 @@ impl WorkspaceView {
                                 .min_h_0()
                                 .flex()
                                 .flex_col()
-                                // The title and the close button stay put; only the rows scroll.
+                                .children(header)
+                                // The card is the scroll area, so its border stays in view and
+                                // shows that the rows go on inside it, instead of the page
+                                // ending in a cut. Its rows are its direct children, which is
+                                // what lets the keyboard scroll a control into view.
                                 .child(
                                     div()
-                                        .flex_none()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .px_5()
-                                        .pt_4()
-                                        .pb_2()
-                                        .child(
-                                            div()
-                                                .text_lg()
-                                                .text_color(ui.text)
-                                                .child(section.label()),
-                                        )
-                                        .child(close),
-                                )
-                                .child(
-                                    div()
-                                        .id("settings-content")
                                         .flex_1()
                                         .min_h_0()
-                                        .overflow_y_scroll()
+                                        .flex()
+                                        .flex_col()
                                         .px_5()
                                         .pb_5()
-                                        // The rows of a section sit in one card; the last separator
-                                        // is pulled out of sight under the card's edge.
+                                        .when(narrow, Styled::pt_3)
                                         .child(
                                             div()
+                                                .id("settings-content")
+                                                .min_h_0()
                                                 .rounded_lg()
                                                 .border_1()
                                                 .border_color(ui.hairline)
                                                 .bg(crate::theme::with_alpha(ui.surface, 0.25))
                                                 .px_4()
-                                                .overflow_hidden()
-                                                .child(div().mb(px(-1.0)).children(rows)),
+                                                .overflow_y_scroll()
+                                                .track_scroll(&self.settings.content_scroll)
+                                                .children(
+                                                    // A row must keep its height and scroll, not shrink to fit
+                                                    // (a wrapped group of pills would overlap the next row).
+                                                    rows.into_iter()
+                                                        .map(|row| div().flex_none().child(row)),
+                                                ),
                                         ),
                                 ),
                         ),
