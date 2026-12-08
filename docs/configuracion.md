@@ -92,7 +92,7 @@ bar = "#11111b"
 surface = "#313244"
 border = "#313244"
 text = "#cdd6f4"
-text_dim = "#6c7086"
+text_dim = "#83889f"       # texto secundario: procura >= 4.5:1 sobre barra y fondo
 accent = "#89b4fa"
 ```
 
