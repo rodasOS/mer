@@ -12,7 +12,7 @@ use gpui::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, div,
     prelude::FluentBuilder as _, px,
 };
-use mer_agents::{AgentKey, AgentStatus, ForegroundProcess, HookKind, program_label};
+use mer_agents::{AgentKey, AgentStatus, ForegroundProcess, HookKind, StatusMark, program_label};
 use mer_core::{Accent, AgentMemo, PaneId, Program, SpaceKind, SpaceState, Tab};
 use mer_ipc::{CtlCommand, Incoming, Request, Response, SpaceInfo};
 
@@ -55,7 +55,10 @@ fn rank(status: AgentStatus) -> u8 {
 
 pub(super) fn status_color(palette: &Palette, status: AgentStatus) -> Hsla {
     match status {
-        AgentStatus::Working => palette.chrome.accent,
+        // Not the accent: the accent is the selection of terminal rows and the focus ring, and a
+        // busy agent must not look selected. Cyan is the one ansi hue apart from the accent
+        // (blue), the waiting yellow and the done green.
+        AgentStatus::Working => palette.ansi[6],
         AgentStatus::Waiting => palette.ansi[3],
         AgentStatus::Done => palette.ansi[2],
         AgentStatus::Idle => palette.chrome.text_dim,
@@ -82,6 +85,29 @@ fn is_safe_session_id(id: &str) -> bool {
 const PROGRAM_TITLE_DELAY: std::time::Duration = std::time::Duration::from_millis(800);
 
 impl WorkspaceView {
+    /// The indicator of an agent's status: one shape per status (`AgentStatus::mark`) in the
+    /// status color, in a square box of `size` so rows line up whatever the shape.
+    pub(super) fn status_mark(&self, status: AgentStatus, size: f32) -> AnyElement {
+        let color = status_color(&self.palette, status);
+        let extent = self.ui_px(size);
+        let shape = match status.mark() {
+            StatusMark::Disc => div().size(extent).rounded_full().bg(color),
+            StatusMark::Ring => {
+                div().size(extent).rounded_full().border(self.ui_px(2.0)).border_color(color)
+            }
+            StatusMark::Square => div().size(self.ui_px(size - 1.0)).rounded_sm().bg(color),
+            StatusMark::Dash => div().w(extent).h(self.ui_px(2.0)).rounded_full().bg(color),
+        };
+        div()
+            .size(extent)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(shape)
+            .into_any_element()
+    }
+
     /// Looks at what runs in the foreground of a pane's terminal and updates what the pane
     /// says it runs (for the tab's name) and its agent entry.
     pub(super) fn inspect_foreground(&mut self, id: PaneId, cx: &mut Context<Self>) {
@@ -758,13 +784,7 @@ impl WorkspaceView {
                         .flex_row()
                         .items_center()
                         .gap(self.ui_px(8.0))
-                        .child(
-                            div()
-                                .size(self.ui_px(if urgent { 10.0 } else { 8.0 }))
-                                .flex_none()
-                                .rounded_full()
-                                .bg(color),
-                        )
+                        .child(self.status_mark(status, if urgent { 10.0 } else { 8.0 }))
                         .child(
                             div()
                                 .flex_1()

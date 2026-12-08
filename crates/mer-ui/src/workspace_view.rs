@@ -26,7 +26,7 @@ use mer_core::{
 use mer_store::{Scrollback, StateDir, Store, UiState, WindowMode, WindowState, Writer};
 use mer_term::snapshot::RESTORED_MARK;
 
-use self::agents::{AgentInfo, status_color};
+use self::agents::AgentInfo;
 use self::context::Picker;
 use self::context_menu::{ContextMenu, MenuTarget};
 use self::settings_panel::SettingsState;
@@ -994,8 +994,18 @@ impl WorkspaceView {
                 }
                 return;
             }
-            Cmd::NextTab => self.model.cycle_tab(true),
-            Cmd::PrevTab => self.model.cycle_tab(false),
+            Cmd::NextTab => {
+                if self.settings_cycle_section(true, cx) {
+                    return;
+                }
+                self.model.cycle_tab(true);
+            }
+            Cmd::PrevTab => {
+                if self.settings_cycle_section(false, cx) {
+                    return;
+                }
+                self.model.cycle_tab(false);
+            }
             Cmd::NextSpace => self.model.cycle_space(true),
             Cmd::PrevSpace => self.model.cycle_space(false),
             Cmd::FocusNext => self.model.focus_cycle(true),
@@ -1289,112 +1299,108 @@ impl WorkspaceView {
                 .child("+")
         });
 
-        let tabs =
-            space.tabs().iter().enumerate().filter(|_| !terminal).map(|(index, tab)| {
-                let is_active = index == active;
-                let sleeping = tab.sleeping;
-                let color = tab.color.map(accent_color);
-                // A tab without its own color borrows the space's for its marker.
-                let marker = color.or(if is_active { space_color } else { None });
-                let agent_color =
-                    self.tab_agent_status(tab).map(|status| status_color(&self.palette, status));
-                let title = if sleeping {
-                    format!("zz {}", tab.display_title())
-                } else {
-                    tab.display_title().to_owned()
-                };
-                let place = tab.display_place();
-                self.tab_dnd(div().id(("tab", index)), index, &title, movable, cx)
-                    .group("tab")
-                    .relative()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(self.ui_px(8.0))
-                    .h(self.ui_px(30.0))
-                    .pl_3()
-                    .pr_1()
-                    // The name takes the room it needs; tabs only shrink when they do not all fit.
-                    .min_w(self.ui_px(96.0))
-                    .max_w(self.ui_px(360.0))
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(if is_active { hairline } else { clear })
-                    .cursor_pointer()
-                    .text_color(if is_active { text } else { dim })
-                    .when(is_active, |tab| tab.bg(base))
-                    .when_some(color, move |tab, color| {
-                        tab.bg(with_alpha(color, if is_active { 0.22 } else { 0.10 }))
-                    })
-                    .when(sleeping, |tab| tab.opacity(0.6))
-                    .hover(move |tab| tab.bg(color.map_or(hover, |color| with_alpha(color, 0.30))))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                        this.select_tab(index, cx);
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+        let tabs = space.tabs().iter().enumerate().filter(|_| !terminal).map(|(index, tab)| {
+            let is_active = index == active;
+            let sleeping = tab.sleeping;
+            let color = tab.color.map(accent_color);
+            // A tab without its own color borrows the space's for its marker.
+            let marker = color.or(if is_active { space_color } else { None });
+            let agent_status = self.tab_agent_status(tab);
+            let title = if sleeping {
+                format!("zz {}", tab.display_title())
+            } else {
+                tab.display_title().to_owned()
+            };
+            let place = tab.display_place();
+            self.tab_dnd(div().id(("tab", index)), index, &title, movable, cx)
+                .group("tab")
+                .relative()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(self.ui_px(8.0))
+                .h(self.ui_px(30.0))
+                .pl_3()
+                .pr_1()
+                // The name takes the room it needs; tabs only shrink when they do not all fit.
+                .min_w(self.ui_px(96.0))
+                .max_w(self.ui_px(360.0))
+                .rounded_lg()
+                .border_1()
+                .border_color(if is_active { hairline } else { clear })
+                .cursor_pointer()
+                .text_color(if is_active { text } else { dim })
+                .when(is_active, |tab| tab.bg(base))
+                .when_some(color, move |tab, color| {
+                    tab.bg(with_alpha(color, if is_active { 0.22 } else { 0.10 }))
+                })
+                .when(sleeping, |tab| tab.opacity(0.6))
+                .hover(move |tab| tab.bg(color.map_or(hover, |color| with_alpha(color, 0.30))))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    this.select_tab(index, cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
+                        this.open_menu(MenuTarget::Tab(index), event.position, cx);
+                    }),
+                )
+                .tooltip(tooltip::tip(palette, title.clone(), Self::tab_details(tab)))
+                .tooltip_show_delay(tooltip::SHOW_DELAY)
+                .children(agent_status.map(|status| self.status_mark(status, 8.0)))
+                .child(
+                    div()
+                        // Takes the spare room so the × stays pinned to the right edge.
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .gap(self.ui_px(6.0))
+                        .child(div().min_w_0().truncate().child(SharedString::from(title)))
+                        // The folder, dimmer, next to what runs there.
+                        .children(place.map(|place| {
+                            div()
+                                .min_w_0()
+                                .max_w(self.ui_px(120.0))
+                                .truncate()
+                                .text_color(dim)
+                                .child(SharedString::from(place))
+                        })),
+                )
+                .child(
+                    div()
+                        .id(("tab-close", index))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(self.ui_px(24.0))
+                        .rounded_full()
+                        .text_color(dim)
+                        // The × shows on the open tab and on hover, but always takes its room.
+                        .when(!is_active, |close| {
+                            close.invisible().group_hover("tab", Styled::visible)
+                        })
+                        .hover(move |close| close.bg(hover).text_color(text))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                             cx.stop_propagation();
-                            this.open_menu(MenuTarget::Tab(index), event.position, cx);
-                        }),
-                    )
-                    .tooltip(tooltip::tip(palette, title.clone(), Self::tab_details(tab)))
-                    .tooltip_show_delay(tooltip::SHOW_DELAY)
-                    .children(agent_color.map(|color| {
-                        div().size(self.ui_px(7.0)).flex_none().rounded_full().bg(color)
-                    }))
-                    .child(
-                        div()
-                            // Takes the spare room so the × stays pinned to the right edge.
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_row()
-                            .gap(self.ui_px(6.0))
-                            .child(div().min_w_0().truncate().child(SharedString::from(title)))
-                            // The folder, dimmer, next to what runs there.
-                            .children(place.map(|place| {
-                                div()
-                                    .min_w_0()
-                                    .max_w(self.ui_px(120.0))
-                                    .truncate()
-                                    .text_color(dim)
-                                    .child(SharedString::from(place))
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id(("tab-close", index))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(self.ui_px(18.0))
-                            .rounded_full()
-                            .text_color(dim)
-                            // The × shows on the open tab and on hover, but always takes its room.
-                            .when(!is_active, |close| {
-                                close.invisible().group_hover("tab", Styled::visible)
-                            })
-                            .hover(move |close| close.bg(hover).text_color(text))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                                cx.stop_propagation();
-                                this.close_tab_at(index, cx);
-                            }))
-                            .child("×"),
-                    )
-                    // A straight marker under the name: the underline of a rounded tab would curve.
-                    .children(marker.map(|marker| {
-                        div()
-                            .absolute()
-                            .bottom_0()
-                            .left(self.ui_px(10.0))
-                            .right(self.ui_px(10.0))
-                            .h(px(2.0))
-                            .rounded_full()
-                            .bg(if is_active { marker } else { with_alpha(marker, 0.5) })
-                    }))
-            });
+                            this.close_tab_at(index, cx);
+                        }))
+                        .child("×"),
+                )
+                // A straight marker under the name: the underline of a rounded tab would curve.
+                .children(marker.map(|marker| {
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left(self.ui_px(10.0))
+                        .right(self.ui_px(10.0))
+                        .h(self.ui_px(2.0))
+                        .rounded_full()
+                        .bg(if is_active { marker } else { with_alpha(marker, 0.5) })
+                }))
+        });
 
         // What the bar says for a terminal on its own: what runs, and the folder beside it.
         let heading = terminal.then(|| {

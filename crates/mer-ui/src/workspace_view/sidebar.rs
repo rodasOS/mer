@@ -5,14 +5,13 @@
 use gpui::{
     AnyElement, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, div, hsla,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _,
 };
 use mer_core::{Space, SpaceKind, SpaceState};
 
 use super::context_menu::MenuTarget;
-use super::{SIDEBAR_WIDTH, WorkspaceView, status_color};
+use super::{SIDEBAR_WIDTH, WorkspaceView};
 use crate::commands::Cmd;
-use crate::theme::with_alpha;
 use crate::tooltip;
 
 /// The longest folder shown under a terminal's name, in characters.
@@ -95,7 +94,7 @@ impl WorkspaceView {
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(dim)
-                                .child("WORKSPACE"),
+                                .child("SPACES"),
                         )
                         // Visible, the toggle is here; hidden, it moves to the bar or strip on top.
                         .child(self.render_sidebar_toggle(cx)),
@@ -128,7 +127,7 @@ impl WorkspaceView {
                             this.open_settings(cx);
                         }))
                         .child("⚙  Settings")
-                        .child(tooltip::kbd(palette, "Ctrl+,")),
+                        .child(tooltip::kbd_scaled(palette, "Ctrl+,", self.ui_scale)),
                 )
                 .child(self.render_sidebar_handle(cx))
                 .into_any_element(),
@@ -171,13 +170,14 @@ impl WorkspaceView {
         let chrome = &palette.chrome;
         let (text, dim) = (chrome.text, chrome.text_dim);
         let hover = palette.hover();
+        let (selected, border) = (chrome.surface, palette.hairline());
         let clear = hsla(0.0, 0.0, 0.0, 0.0);
         let is_active = index == self.model.active_index();
         let sleeping = space.state == SpaceState::Sleeping;
         let terminals = space.pane_count();
+        // The space's color is one mark: the bar. Selection is neutral, so the two never mix.
         let color = self.space_color(space.color);
-        let agent_color =
-            self.space_agent_status(index).map(|status| status_color(&self.palette, status));
+        let agent_status = self.space_agent_status(index);
         let detail = format!(
             "{terminals} terminal{}{}",
             if terminals == 1 { "" } else { "s" },
@@ -192,10 +192,10 @@ impl WorkspaceView {
             .px(self.ui_px(8.0))
             .rounded_lg()
             .border_1()
-            .border_color(if is_active { with_alpha(color, 0.35) } else { clear })
+            .border_color(if is_active { border } else { clear })
             .cursor_pointer()
-            .when(is_active, move |row| row.bg(with_alpha(color, 0.16)))
-            .hover(move |row| row.bg(with_alpha(color, if is_active { 0.22 } else { 0.10 })))
+            .when(is_active, move |row| row.bg(selected))
+            .when(!is_active, move |row| row.hover(move |row| row.bg(hover)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                 this.select_space(index, cx);
             }))
@@ -227,12 +227,9 @@ impl WorkspaceView {
                     .when(sleeping, |name| name.opacity(0.75))
                     .child(SharedString::from(space.name.clone())),
             )
-            .children(
-                agent_color.map(|status| {
-                    div().size(self.ui_px(8.0)).flex_none().rounded_full().bg(status)
-                }),
-            )
-            .child(
+            .children(agent_status.map(|status| self.status_mark(status, 8.0)))
+            // The count only says something with more than one terminal, or when asleep.
+            .children((sleeping || terminals > 1).then(|| {
                 div()
                     .flex_none()
                     .flex()
@@ -247,8 +244,8 @@ impl WorkspaceView {
                         format!("zz {terminals}")
                     } else {
                         format!("{terminals}")
-                    }),
-            )
+                    })
+            }))
             .into_any_element()
     }
 
@@ -257,8 +254,9 @@ impl WorkspaceView {
     fn terminal_row(&self, index: usize, space: &Space, cx: &mut Context<Self>) -> AnyElement {
         let palette = &self.palette;
         let chrome = &palette.chrome;
-        let (text, dim, accent) = (chrome.text, chrome.text_dim, chrome.accent);
+        let (text, dim) = (chrome.text, chrome.text_dim);
         let hover = palette.hover();
+        let (selected, border) = (chrome.surface, palette.hairline());
         let clear = hsla(0.0, 0.0, 0.0, 0.0);
         let is_active = index == self.model.active_index();
         let sleeping = space.state == SpaceState::Sleeping;
@@ -269,9 +267,9 @@ impl WorkspaceView {
             .and_then(Self::place_line)
             .map(|line| tooltip::ellipsize_middle(&line, PLACE_MAX));
         let title = space.display_name().to_owned();
-        let agent_color =
-            self.space_agent_status(index).map(|status| status_color(&self.palette, status));
+        let agent_status = self.space_agent_status(index);
         self.space_dnd(div().id(("space", index)), index, &title, cx)
+            .group("terminal-row")
             .flex()
             .flex_row()
             .items_center()
@@ -280,10 +278,10 @@ impl WorkspaceView {
             .px(self.ui_px(8.0))
             .rounded_lg()
             .border_1()
-            .border_color(if is_active { with_alpha(accent, 0.35) } else { clear })
+            .border_color(if is_active { border } else { clear })
             .cursor_pointer()
-            .when(is_active, move |row| row.bg(with_alpha(accent, 0.16)))
-            .hover(move |row| row.bg(with_alpha(accent, if is_active { 0.22 } else { 0.10 })))
+            .when(is_active, move |row| row.bg(selected))
+            .when(!is_active, move |row| row.hover(move |row| row.bg(hover)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                 this.select_space(index, cx);
             }))
@@ -306,7 +304,7 @@ impl WorkspaceView {
                     .rounded_md()
                     .bg(hover)
                     .text_xs()
-                    .text_color(if is_active { accent } else { dim })
+                    .text_color(if is_active { text } else { dim })
                     .when(sleeping, |icon| icon.opacity(0.6))
                     .child(">_"),
             )
@@ -328,11 +326,7 @@ impl WorkspaceView {
                         div().truncate().text_xs().text_color(dim).child(SharedString::from(place))
                     })),
             )
-            .children(
-                agent_color.map(|status| {
-                    div().size(self.ui_px(8.0)).flex_none().rounded_full().bg(status)
-                }),
-            )
+            .children(agent_status.map(|status| self.status_mark(status, 8.0)))
             .children(sleeping.then(|| {
                 div()
                     .flex_none()
@@ -346,7 +340,7 @@ impl WorkspaceView {
                     .text_color(dim)
                     .child("zz")
             }))
-            // A quiet ×: always there, brighter on the open row and when pointed at.
+            // The × shows on the open row and when the row is pointed at, but always takes its room.
             .child(
                 div()
                     .id(("terminal-close", index))
@@ -354,12 +348,14 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(self.ui_px(20.0))
+                    .size(self.ui_px(24.0))
                     .rounded_full()
                     .text_color(dim)
-                    .opacity(if is_active { 0.7 } else { 0.4 })
+                    .when(!is_active, |close| {
+                        close.invisible().group_hover("terminal-row", Styled::visible)
+                    })
                     .cursor_pointer()
-                    .hover(move |close| close.opacity(1.0).bg(hover).text_color(text))
+                    .hover(move |close| close.bg(hover).text_color(text))
                     .tooltip(tooltip::tip(
                         palette,
                         "Close terminal".to_owned(),
@@ -409,7 +405,7 @@ impl WorkspaceView {
             }))
             .child(
                 div()
-                    .w(px(2.0))
+                    .w(self.ui_px(2.0))
                     .h_full()
                     .rounded_full()
                     .bg(if dragging { accent } else { hsla(0.0, 0.0, 0.0, 0.0) })
