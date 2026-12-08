@@ -72,6 +72,12 @@ impl Palette {
         with_alpha(self.chrome.border, 0.7)
     }
 
+    /// Ring drawn around the element that has keyboard focus (`focus_visible`): the accent at
+    /// full opacity, so it keeps 3:1 against the bars and surfaces of every theme.
+    pub fn focus_ring(&self) -> Hsla {
+        self.chrome.accent
+    }
+
     pub fn resolve(&self, color: Color) -> Hsla {
         match color {
             Color::Spec(rgb) => from_rgb(rgb),

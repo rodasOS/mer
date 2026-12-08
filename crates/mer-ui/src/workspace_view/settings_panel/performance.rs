@@ -3,13 +3,10 @@
 //! Nothing in `mer` polls, so none of these costs CPU while idle. They are grouped here so the
 //! price of each one is in plain sight and a lighter setup is one click away.
 
-use gpui::{
-    AnyElement, ClickEvent, Context, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, div,
-};
+use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled, div};
 use mer_config::Config;
 
-use super::{Ui, WorkspaceView, pill, setting_row};
+use super::{Ui, WorkspaceView};
 
 /// Turns every optional feature of this panel on or off together.
 fn set_optional(config: &mut Config, on: bool) {
@@ -33,12 +30,28 @@ impl WorkspaceView {
         config: &Config,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let preset = |index: usize, label: &str, on: bool, cx: &mut Context<Self>| {
-            pill(ui, ("performance-preset", index), label.to_owned(), all_optional_are(config, on))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.update_config(cx, move |config| set_optional(config, on));
-                }))
+        // The note is the first child of the card, before the first row.
+        self.claim_row();
+        // "Everything on" and "Lightweight"; neither is selected when the features are mixed.
+        let selected = if all_optional_are(config, true) {
+            Some(0)
+        } else if all_optional_are(config, false) {
+            Some(1)
+        } else {
+            None
         };
+        let presets = self
+            .choice(
+                ui,
+                "performance-preset",
+                vec!["Everything on".to_owned(), "Lightweight".to_owned()],
+                selected,
+                |this, position, cx| {
+                    this.update_config(cx, move |config| set_optional(config, position == 0));
+                },
+                cx,
+            )
+            .into_any_element();
         vec![
             div()
                 .py_3()
@@ -49,20 +62,14 @@ impl WorkspaceView {
                      says what it costs and what it needs.",
                 )
                 .into_any_element(),
-            setting_row(
+            self.row(
                 ui,
                 "Preset",
                 "Switch the optional features below on or off at once. Scrollback and the \
                  other settings are left as they are",
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .child(preset(0, "Everything on", true, cx))
-                    .child(preset(1, "Lightweight", false, cx))
-                    .into_any_element(),
+                presets,
             ),
-            setting_row(
+            self.row(
                 ui,
                 "Scrollback",
                 "Lines kept per terminal, for new terminals. Memory: grows with the number of \
@@ -78,7 +85,7 @@ impl WorkspaceView {
                     cx,
                 ),
             ),
-            setting_row(
+            self.row(
                 ui,
                 "Scrollbar",
                 "A scrollbar on each terminal and a button to jump back to the bottom. Cost: a \
@@ -91,7 +98,7 @@ impl WorkspaceView {
                     cx,
                 ),
             ),
-            setting_row(
+            self.row(
                 ui,
                 "Git and node chips",
                 "The branch and node version under each terminal, with a list to switch them. \
@@ -105,7 +112,7 @@ impl WorkspaceView {
                     cx,
                 ),
             ),
-            setting_row(
+            self.row(
                 ui,
                 "Node version the project asks for",
                 "Colors the node chip and marks the version in the list when .nvmrc or \

@@ -9,7 +9,7 @@ use gpui::{
     KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, relative,
 };
-use mer_core::Accent;
+use mer_core::{Accent, DialogButton};
 
 use super::{PALETTE_ROWS, Prompt, PromptKind, WorkspaceView};
 use crate::commands;
@@ -56,9 +56,42 @@ impl Prompt {
     fn is_destructive(&self) -> bool {
         matches!(self.kind, PromptKind::ConfirmDeleteSpace { .. })
     }
+
+    /// The button with keyboard focus in a confirmation. `selected` is the focus slot: `0` is
+    /// the default button (Cancel when destructive), so a reset always lands on the safe one.
+    fn focused_button(&self) -> DialogButton {
+        mer_core::focused_button(self.is_destructive(), self.selected)
+    }
 }
 
 impl WorkspaceView {
+    /// Keys of the open prompt. The palette and the rename boxes keep the shared handler; the
+    /// confirmations move focus between their two buttons and Enter presses the focused one,
+    /// so a destructive dialog never runs on a bare Enter.
+    fn on_dialog_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(prompt) = self.prompt.as_ref() else { return };
+        if prompt.takes_text() {
+            return self.on_prompt_key(event, cx);
+        }
+        match event.keystroke.key.as_str() {
+            "escape" => self.close_prompt(cx),
+            "enter" => {
+                if prompt.focused_button() == DialogButton::Confirm {
+                    self.accept_prompt(cx);
+                } else {
+                    self.close_prompt(cx);
+                }
+            }
+            "tab" | "left" | "right" | "up" | "down" => {
+                if let Some(prompt) = self.prompt.as_mut() {
+                    prompt.selected = mer_core::toggle_slot(prompt.selected);
+                }
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
     fn space_name(&self, index: usize) -> String {
         self.model.spaces().get(index).map(|s| s.display_name().to_owned()).unwrap_or_default()
     }
@@ -214,10 +247,13 @@ impl WorkspaceView {
                                 this.accept_prompt(cx);
                             }))
                             .child(entry.label)
-                            .children(
-                                (!entry.shortcut.is_empty())
-                                    .then(|| crate::tooltip::kbd(&self.palette, entry.shortcut)),
-                            )
+                            .children((!entry.shortcut.is_empty()).then(|| {
+                                crate::tooltip::kbd_scaled(
+                                    &self.palette,
+                                    entry.shortcut,
+                                    self.ui_scale,
+                                )
+                            }))
                             .into_any_element()
                     })
                     .collect()
@@ -226,11 +262,14 @@ impl WorkspaceView {
             Vec::new()
         };
 
+        let clear = gpui::hsla(0.0, 0.0, 0.0, 0.0);
         let primary_fill = if prompt.is_destructive() { accent_color(Accent::Red) } else { accent };
         let footer = (!palette).then(|| {
             // A chip on the neutral button; on the colored one it is a tint of the button itself.
+            let focused = prompt.focused_button();
+            let ring = self.palette.focus_ring();
             let key_hint = |label: &'static str, on_fill: bool| {
-                crate::tooltip::kbd(&self.palette, label).map(|chip| {
+                crate::tooltip::kbd_scaled(&self.palette, label, self.ui_scale).map(|chip| {
                     if on_fill {
                         chip.bg(crate::theme::with_alpha(self.palette.background, 0.25))
                             .text_color(self.palette.background)
@@ -255,6 +294,8 @@ impl WorkspaceView {
                         .h(self.ui_px(32.0))
                         .px_4()
                         .rounded_lg()
+                        .border_2()
+                        .border_color(if focused == DialogButton::Cancel { ring } else { clear })
                         .cursor_pointer()
                         .bg(surface)
                         .text_color(text)
@@ -263,7 +304,10 @@ impl WorkspaceView {
                             this.close_prompt(cx);
                         }))
                         .child("Cancel")
-                        .child(key_hint("Esc", false)),
+                        .child(key_hint("Esc", false))
+                        .children(
+                            (focused == DialogButton::Cancel).then(|| key_hint("Enter", false)),
+                        ),
                 )
                 .child(
                     div()
@@ -274,6 +318,8 @@ impl WorkspaceView {
                         .h(self.ui_px(32.0))
                         .px_4()
                         .rounded_lg()
+                        .border_2()
+                        .border_color(if focused == DialogButton::Confirm { ring } else { clear })
                         .cursor_pointer()
                         .bg(primary_fill)
                         .text_color(self.palette.background)
@@ -283,14 +329,16 @@ impl WorkspaceView {
                             this.accept_prompt(cx);
                         }))
                         .child(prompt.primary_label())
-                        .child(key_hint("Enter", true)),
+                        .children(
+                            (focused == DialogButton::Confirm).then(|| key_hint("Enter", true)),
+                        ),
                 )
         });
 
         let panel = div()
             .track_focus(&self.prompt_focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                this.on_prompt_key(event, cx);
+                this.on_dialog_key(event, cx);
             }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .w(self.ui_px(if palette { PALETTE_WIDTH } else { DIALOG_WIDTH }))

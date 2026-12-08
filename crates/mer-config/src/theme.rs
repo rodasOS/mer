@@ -35,6 +35,23 @@ impl Rgb {
         format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
     }
 
+    /// WCAG relative luminance (0.0 black, 1.0 white).
+    #[must_use]
+    pub fn luminance(self) -> f32 {
+        let lin = |v: u8| {
+            let c = f32::from(v) / 255.0;
+            if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(self.r) + 0.7152 * lin(self.g) + 0.0722 * lin(self.b)
+    }
+
+    /// WCAG contrast ratio between two colors (1.0 to 21.0).
+    #[must_use]
+    pub fn contrast(self, other: Rgb) -> f32 {
+        let (a, b) = (self.luminance(), other.luminance());
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
     /// Linear blend: `t = 0.0` gives `self`, `t = 1.0` gives `other`.
     #[must_use]
     pub fn blend(self, other: Rgb, t: f32) -> Rgb {
@@ -72,6 +89,9 @@ pub struct Theme {
     pub chrome: ChromeColors,
 }
 
+/// WCAG AA ratio for normal text; the floor for `text_dim`.
+const MIN_TEXT_CONTRAST: f32 = 4.5;
+
 impl ChromeColors {
     /// Derive chrome colors from the terminal colors. Used for any chrome key a
     /// theme does not set:
@@ -81,7 +101,10 @@ impl ChromeColors {
     /// - `surface`: background blended 10% toward the foreground;
     /// - `border`: background blended 18% toward the foreground;
     /// - `text`: the foreground;
-    /// - `text_dim`: background blended 50% toward the foreground;
+    /// - `text_dim`: background blended toward the foreground, starting at
+    ///   50% and going up in 1% steps until it reaches WCAG 4.5:1 on both the
+    ///   sidebar and the terminal background (capped at 95%). Only lightness
+    ///   moves, so the hue of the theme is kept;
     /// - `accent`: `ansi[4]` (blue).
     #[must_use]
     pub fn derive(dark: bool, foreground: Rgb, background: Rgb, ansi: &[Rgb; 16]) -> Self {
@@ -90,13 +113,22 @@ impl ChromeColors {
         } else {
             background.blend(Rgb::new(255, 255, 255), 0.4)
         };
+        let text_dim = (50..=95)
+            .map(|p| {
+                #[allow(clippy::cast_precision_loss)] // p is at most 95
+                background.blend(foreground, p as f32 / 100.0)
+            })
+            .find(|c| {
+                c.contrast(side) >= MIN_TEXT_CONTRAST && c.contrast(background) >= MIN_TEXT_CONTRAST
+            })
+            .unwrap_or_else(|| background.blend(foreground, 0.95));
         Self {
             sidebar: side,
             bar: side,
             surface: background.blend(foreground, 0.10),
             border: background.blend(foreground, 0.18),
             text: foreground,
-            text_dim: background.blend(foreground, 0.5),
+            text_dim,
             accent: ansi[4],
         }
     }
@@ -142,7 +174,10 @@ pub fn builtin_themes() -> Vec<Theme> {
             surface: rgb("313244"),
             border: rgb("313244"),
             text: rgb("cdd6f4"),
-            text_dim: rgb("6c7086"),
+            // Lifted from catppuccin overlay0 (#6c7086, 3.2:1) to reach 4.5:1 on sidebar,
+            // bar and background. Over `surface` and hover it stays near 3.5-4.1:1:
+            // reaching 4.5 there would leave under 2:1 against `text`.
+            text_dim: rgb("83889f"),
             accent: rgb("89b4fa"),
         },
     };
@@ -340,7 +375,7 @@ mod tests {
         assert_eq!(t.chrome.surface.to_hex(), "#313244");
         assert_eq!(t.chrome.border.to_hex(), "#313244");
         assert_eq!(t.chrome.text.to_hex(), "#cdd6f4");
-        assert_eq!(t.chrome.text_dim.to_hex(), "#6c7086");
+        assert_eq!(t.chrome.text_dim.to_hex(), "#83889f");
         assert_eq!(t.chrome.accent.to_hex(), "#89b4fa");
     }
 
@@ -397,8 +432,47 @@ mod tests {
         assert_eq!(t.chrome.accent, t.ansi[4]);
         assert_eq!(t.chrome.sidebar, Rgb::new(0, 0, 0));
         assert_eq!(t.chrome.surface, Rgb::new(26, 26, 26));
+        // 50% (128) gives 5.3:1 on black, so the derived value is unchanged here.
         assert_eq!(t.chrome.text_dim, Rgb::new(128, 128, 128));
         assert_eq!(find_theme(&themes, "u").chrome.accent.to_hex(), "#ff0000");
         assert_eq!(find_theme(&themes, "nonexistent").name, "mocha");
+    }
+
+    #[test]
+    fn contrast_matches_wcag_reference() {
+        let (w, b) = (Rgb::new(255, 255, 255), Rgb::new(0, 0, 0));
+        assert!((w.contrast(b) - 21.0).abs() < 0.01);
+        assert!((b.contrast(w) - 21.0).abs() < 0.01);
+        assert!((w.contrast(w) - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn builtin_text_dim_reaches_aa_on_chrome_and_background() {
+        for t in builtin_themes() {
+            let d = t.chrome.text_dim;
+            for (what, bg) in
+                [("sidebar", t.chrome.sidebar), ("bar", t.chrome.bar), ("background", t.background)]
+            {
+                let r = d.contrast(bg);
+                assert!(r >= 4.5, "{} text_dim on {what}: {r:.2}", t.name);
+            }
+            // Hierarchy: still clearly dimmer than text.
+            assert!(t.chrome.text.contrast(t.chrome.sidebar) > d.contrast(t.chrome.sidebar) + 1.5);
+            // Over surface it is best effort (documented limit), but not below 3:1.
+            assert!(d.contrast(t.chrome.surface) >= 3.0, "{} on surface", t.name);
+        }
+    }
+
+    #[test]
+    fn derived_text_dim_reaches_aa_for_typical_dark_and_light() {
+        let ansi = [Rgb::new(0, 0, 0); 16];
+        for (dark, fg, bg) in [(true, "cdd6f4", "1e1e2e"), (false, "4c4f69", "eff1f5")] {
+            let (fg, bg) = (rgb(fg), rgb(bg));
+            let c = ChromeColors::derive(dark, fg, bg, &ansi);
+            assert!(c.text_dim.contrast(c.sidebar) >= 4.5);
+            assert!(c.text_dim.contrast(c.bar) >= 4.5);
+            assert!(c.text_dim.contrast(bg) >= 4.5);
+            assert!(c.text.contrast(bg) > c.text_dim.contrast(bg));
+        }
     }
 }

@@ -22,7 +22,32 @@ pub enum AgentStatus {
     Done,
 }
 
+/// The shape that stands for a status, so it never depends on color alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusMark {
+    /// A filled disc: busy.
+    Disc,
+    /// A hollow ring: waiting for the user.
+    Ring,
+    /// A filled rounded square: finished.
+    Square,
+    /// A short horizontal bar: nothing going on.
+    Dash,
+}
+
 impl AgentStatus {
+    /// The shape drawn for this status. Each status has its own, so color-blind users and
+    /// monochrome themes can still tell them apart.
+    #[must_use]
+    pub fn mark(self) -> StatusMark {
+        match self {
+            Self::Working => StatusMark::Disc,
+            Self::Waiting => StatusMark::Ring,
+            Self::Done => StatusMark::Square,
+            Self::Idle => StatusMark::Dash,
+        }
+    }
+
     /// The status after a hook event.
     #[must_use]
     pub fn after(self, hook: HookKind) -> Self {
@@ -91,6 +116,18 @@ impl AgentKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_status_has_its_own_mark() {
+        let all =
+            [AgentStatus::Idle, AgentStatus::Working, AgentStatus::Waiting, AgentStatus::Done];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a.mark(), b.mark(), "{a:?} and {b:?} share a shape");
+            }
+        }
+        assert_eq!(AgentStatus::Waiting.mark(), StatusMark::Ring);
+    }
 
     #[test]
     fn a_normal_turn_goes_idle_working_waiting_working_done() {
