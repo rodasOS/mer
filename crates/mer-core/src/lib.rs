@@ -7,12 +7,16 @@
 mod accent;
 mod context;
 mod ids;
+mod keynav;
 mod layout;
 mod workspace;
 
 pub use accent::Accent;
 pub use context::{NodeFit, NodeNeed, PaneContext, filter_items};
 pub use ids::{PaneId, SpaceId, TabId};
+pub use keynav::{
+    DialogButton, Step, default_button, focused_button, step_selectable, toggle_slot,
+};
 pub use layout::{Axis, Direction, Layout};
 pub use workspace::{
     AgentMemo, CloseOutcome, InvalidData, Pane, Program, Space, SpaceData, SpaceKind, SpaceState,
