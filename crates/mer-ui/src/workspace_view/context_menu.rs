@@ -7,9 +7,9 @@
 use gpui::{
     AnyElement, ClickEvent, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled,
-    anchored, div, hsla, prelude::FluentBuilder as _, px,
+    anchored, div, hsla, prelude::FluentBuilder as _,
 };
-use mer_core::{Accent, Axis, PaneId, Space, SpaceState};
+use mer_core::{Accent, Axis, PaneId, Space, SpaceState, Step};
 
 use super::{PromptKind, WorkspaceView};
 use crate::commands::Cmd;
@@ -72,6 +72,28 @@ pub(super) enum MenuEntry {
 pub(super) struct ContextMenu {
     position: Point<Pixels>,
     entries: Vec<MenuEntry>,
+    /// Row highlighted with the keyboard (`None` until the first arrow key).
+    highlight: Option<usize>,
+}
+
+impl ContextMenu {
+    /// Moves the highlight, skipping separators, color rows and disabled items.
+    fn step(&mut self, step: Step) {
+        let selectable: Vec<bool> = self
+            .entries
+            .iter()
+            .map(|entry| matches!(entry, MenuEntry::Item { enabled: true, .. }))
+            .collect();
+        self.highlight = mer_core::step_selectable(&selectable, self.highlight, step);
+    }
+
+    /// The action of the highlighted row, if there is one.
+    fn highlighted_action(&self) -> Option<MenuAction> {
+        match self.entries.get(self.highlight?)? {
+            MenuEntry::Item { action, enabled: true, .. } => Some(*action),
+            _ => None,
+        }
+    }
 }
 
 fn item(label: &str, hint: &'static str, action: MenuAction) -> MenuEntry {
@@ -97,7 +119,7 @@ impl WorkspaceView {
         if entries.is_empty() {
             return;
         }
-        self.menu = Some(ContextMenu { position, entries });
+        self.menu = Some(ContextMenu { position, entries, highlight: None });
         self.want_focus = Some(super::Focus::Menu);
         cx.notify();
     }
@@ -362,8 +384,12 @@ impl WorkspaceView {
             (chrome.surface, chrome.text, chrome.text_dim, self.palette.hairline());
         let clear = hsla(0.0, 0.0, 0.0, 0.0);
 
+        let highlight = menu.highlight;
+        let ring = self.palette.focus_ring();
         let rows = menu.entries.iter().enumerate().map(|(n, entry)| match entry {
-            MenuEntry::Separator => div().h(px(1.0)).mx_2().my_1().bg(border).into_any_element(),
+            MenuEntry::Separator => {
+                div().h(self.ui_px(1.0)).mx_2().my_1().bg(border).into_any_element()
+            }
             MenuEntry::Item { label, hint, action, danger, enabled } => {
                 let action = *action;
                 let color = if !*enabled {
@@ -383,6 +409,9 @@ impl WorkspaceView {
                     .h(self.ui_px(30.0))
                     .px_3()
                     .rounded_lg()
+                    .border_2()
+                    .border_color(if highlight == Some(n) { ring } else { clear })
+                    .when(highlight == Some(n), |row| row.bg(self.palette.hover()))
                     .text_color(color)
                     .when(!*enabled, |row| row.opacity(0.5))
                     .when(*enabled, |row| {
@@ -393,7 +422,11 @@ impl WorkspaceView {
                         )
                     })
                     .child(SharedString::from(label.clone()))
-                    .children((!hint.is_empty()).then(|| crate::tooltip::kbd(&self.palette, *hint)))
+                    .children(
+                        (!hint.is_empty()).then(|| {
+                            crate::tooltip::kbd_scaled(&self.palette, *hint, self.ui_scale)
+                        }),
+                    )
                     .into_any_element()
             }
             MenuEntry::Colors { target, current } => {
@@ -436,7 +469,7 @@ impl WorkspaceView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(self.ui_px(6.0))
                     .px_3()
                     .py_2()
                     .child(swatch(0, None))
@@ -473,8 +506,22 @@ impl WorkspaceView {
                 .occlude()
                 .track_focus(&self.menu_focus)
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                    if event.keystroke.key == "escape" {
-                        this.close_menu(cx);
+                    match event.keystroke.key.as_str() {
+                        "escape" => this.close_menu(cx),
+                        key @ ("up" | "down") => {
+                            if let Some(menu) = this.menu.as_mut() {
+                                menu.step(if key == "up" { Step::Prev } else { Step::Next });
+                                cx.notify();
+                            }
+                        }
+                        "enter" => {
+                            if let Some(action) =
+                                this.menu.as_ref().and_then(ContextMenu::highlighted_action)
+                            {
+                                this.apply_menu(action, cx);
+                            }
+                        }
+                        _ => {}
                     }
                 }))
                 .on_mouse_down(

@@ -93,14 +93,15 @@ pub fn tip(
     }
 }
 
-/// A small rounded chip showing a key, such as `Ctrl+,` or `Esc`.
-pub fn kbd(palette: &Palette, label: impl Into<SharedString>) -> Div {
+/// A small rounded chip showing a key, such as `Ctrl+,` or `Esc`, with its pixel measures
+/// multiplied by `ui_scale` (`appearance.ui_scale`).
+pub fn kbd_scaled(palette: &Palette, label: impl Into<SharedString>, ui_scale: f32) -> Div {
     div()
         .flex_none()
         .flex()
         .items_center()
-        .h(px(18.0))
-        .px(px(6.0))
+        .h(px(18.0 * ui_scale))
+        .px(px(6.0 * ui_scale))
         .rounded_md()
         .bg(palette.hover())
         .text_xs()
