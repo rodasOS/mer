@@ -1,0 +1,4 @@
+{
+  "run": "I=/tmp/mer-s; mkdir -p $I/{state,config,run}; XDG_STATE_HOME=$I/state XDG_CONFIG_HOME=$I/config XDG_RUNTIME_DIR=$I/run WAYLAND_DISPLAY=/run/user/$(id -u)/wayland-1 cargo run",
+  "capture": "spectacle -a -b -n -o <file>"
+}
