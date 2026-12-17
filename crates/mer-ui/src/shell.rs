@@ -1,5 +1,6 @@
 //! Which shell new terminals run.
 
+#[cfg(any(not(windows), test))]
 use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;

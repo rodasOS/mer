@@ -881,11 +881,16 @@ impl TerminalView {
         }
         if event.button == UiButton::Left && self.selecting {
             self.selecting = false;
-            // Selecting copies to the primary selection, so a middle click pastes it elsewhere.
-            let text = self.session.borrow().term().lock().selection_to_string();
-            if let Some(text) = text.filter(|text| !text.is_empty()) {
-                cx.write_to_primary(ClipboardItem::new_string(text));
+            // Selecting copies to the primary selection on Linux/FreeBSD so a middle click pastes it elsewhere.
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            {
+                let text = self.session.borrow().term().lock().selection_to_string();
+                if let Some(text) = text.filter(|text| !text.is_empty()) {
+                    cx.write_to_primary(ClipboardItem::new_string(text));
+                }
             }
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+            let _ = cx;
         }
     }
 
@@ -931,7 +936,11 @@ impl TerminalView {
     }
 
     fn paste_primary(&self, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_primary().and_then(|item| item.text()) {
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let item = cx.read_from_primary();
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        let item = cx.read_from_clipboard();
+        if let Some(text) = item.and_then(|item| item.text()) {
             self.paste_text(&text);
         }
     }
