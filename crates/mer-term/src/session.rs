@@ -573,6 +573,19 @@ fn drain_pty_reads(
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)] // `alacritty_terminal::tty::EventedReadWrite::register` is an unsafe trait method
+fn register_pty(
+    pty: &mut tty::Pty,
+    poller: &Arc<Poller>,
+    interest: PollEvent,
+    mode: PollMode,
+) -> std::io::Result<()> {
+    // SAFETY: `pty` lives for the entire duration of `run_pty_loop` and `pty.deregister(poller)`
+    // runs before `pty` or `poller` is dropped, matching `alacritty_terminal::event_loop`.
+    unsafe { pty.register(poller, interest, mode) }
+}
+
+#[cfg(windows)]
 fn run_pty_loop(
     mut pty: tty::Pty,
     term: &Arc<FairMutex<Term<EventProxy>>>,
@@ -587,10 +600,7 @@ fn run_pty_loop(
     let mut interest = PollEvent::readable(0);
     let poll_mode = PollMode::Level;
 
-    // SAFETY: `pty` lives for the entire duration of `run_pty_loop` and `pty.deregister(poller)`
-    // runs before `pty` or `poller` is dropped, matching `alacritty_terminal::event_loop`.
-    #[allow(unsafe_code)]
-    if unsafe { pty.register(poller, interest, poll_mode) }.is_err() {
+    if register_pty(&mut pty, poller, interest, poll_mode).is_err() {
         term.lock().exit();
         proxy.send_event(Event::Wakeup);
         return;

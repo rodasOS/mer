@@ -116,6 +116,7 @@ fn find_deepest_child(
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)] // Win32 Toolhelp32 snapshot FFI
 fn snapshot_processes() -> Option<Vec<(u32, u32, String)>> {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -127,7 +128,6 @@ fn snapshot_processes() -> Option<Vec<(u32, u32, String)>> {
     impl Drop for HandleGuard {
         fn drop(&mut self) {
             // SAFETY: `self.0` is a valid snapshot handle returned by `CreateToolhelp32Snapshot`.
-            #[allow(unsafe_code)]
             unsafe {
                 CloseHandle(self.0);
             }
@@ -136,32 +136,25 @@ fn snapshot_processes() -> Option<Vec<(u32, u32, String)>> {
 
     // SAFETY: `CreateToolhelp32Snapshot` with `TH32CS_SNAPPROCESS` takes no pointers and returns
     // `INVALID_HANDLE_VALUE` on failure.
-    #[allow(unsafe_code)]
     let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
         return None;
     }
     let _guard = HandleGuard(handle);
 
-    let mut entry: PROCESSENTRY32W =
-        // SAFETY: `PROCESSENTRY32W` is a plain C struct of integers and fixed-size arrays.
-        #[allow(unsafe_code)]
-        unsafe { std::mem::zeroed() };
+    // SAFETY: `PROCESSENTRY32W` is a plain C struct of integers and fixed-size arrays.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = u32::try_from(std::mem::size_of::<PROCESSENTRY32W>()).ok()?;
 
     let mut out = Vec::new();
     // SAFETY: `handle` is valid and `entry.dwSize` is initialized to `size_of::<PROCESSENTRY32W>()`.
-    #[allow(unsafe_code)]
     let mut ok = unsafe { Process32FirstW(handle, &raw mut entry) } != 0;
     while ok {
         let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
         let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
         out.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
         // SAFETY: `handle` is valid and `entry` remains initialized.
-        #[allow(unsafe_code)]
-        {
-            ok = unsafe { Process32NextW(handle, &raw mut entry) } != 0;
-        }
+        ok = unsafe { Process32NextW(handle, &raw mut entry) } != 0;
     }
     Some(out)
 }

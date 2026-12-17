@@ -55,6 +55,7 @@ fn expand_home(path: &str) -> PathBuf {
 
 /// A volume in percent, as each player wants it: `pw-play` takes 0.0 to 1.0 and `paplay` a
 /// linear value up to 65536. Above 100 % is cut to 100 %.
+#[cfg(any(not(windows), test))]
 pub fn player_volume(percent: u32) -> (String, String) {
     let percent = percent.min(100);
     let pipewire = format!("{:.2}", f64::from(percent) / 100.0);
@@ -139,6 +140,7 @@ fn resolve_windows_sound(sound: &str) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)] // Win32 PlaySoundW FFI
 fn play_wav_windows(path: &Path) {
     use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
@@ -146,7 +148,6 @@ fn play_wav_windows(path: &Path) {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     // SAFETY: `wide` is a valid null-terminated UTF-16 string and `PlaySoundW` reads it
     // synchronously before returning when `SND_FILENAME | SND_ASYNC` is passed.
-    #[allow(unsafe_code)]
     unsafe {
         PlaySoundW(wide.as_ptr(), std::ptr::null_mut(), SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
     }

@@ -22,6 +22,7 @@ fn main() -> ExitCode {
 /// (`mer ctl`, `mer --help`, ...) and none of the standard handles are already redirected pipes,
 /// attach to the parent console so interactive output reaches the caller's shell.
 #[cfg(windows)]
+#[allow(unsafe_code)] // Win32 GetStdHandle / AttachConsole FFI
 fn attach_parent_console_if_cli() {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Console::{
@@ -35,7 +36,6 @@ fn attach_parent_console_if_cli() {
 
     // SAFETY: `GetStdHandle` and `AttachConsole` take plain integer constants and have no memory
     // safety preconditions.
-    #[allow(unsafe_code)]
     unsafe {
         let has_handle = |kind| {
             let h = GetStdHandle(kind);
