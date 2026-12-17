@@ -47,7 +47,7 @@ pub fn socket_path() -> Option<PathBuf> {
                     .or_else(|| std::env::var_os("HOME"))
                     .map(|home| PathBuf::from(home).join("AppData").join("Local"))
             })?;
-        return Some(base.join("mer").join("run").join("mer.sock"));
+        Some(base.join("mer").join("run").join("mer.sock"))
     }
     #[cfg(not(windows))]
     {
