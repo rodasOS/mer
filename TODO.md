@@ -27,18 +27,11 @@ Pendientes que no se hicieron a propósito. Cada uno tiene un costo que se prefi
 - **Temporizador de auto-dormir** de 1 minuto: corre aunque la opción esté en 0; la ganancia es
   un despertar por minuto.
 
-## Port a Windows
+## Instalador nativo de Windows (MSI / Inno Setup / Winget)
 
-- **Qué:** que `mer` compile y corra en Windows, para que `release-windows.yml` pueda publicar
-  un `.exe`. Hoy falla al compilar.
-- **Trabajo:** IPC (`mer-ipc`) con named pipes en vez de sockets Unix; detección de agentes
-  (`mer-agents/src/process.rs`) sin `/proc` (p. ej. `sysinfo`); directorio del shell
-  (`mer-term/src/session.rs`) por OSC 7 en vez de `/proc/<pid>/cwd`; rutas de `mer-config`
-  con `%APPDATA%`; sonido sin `pw-play`/`paplay`; integración de shell para PowerShell; quitar
-  KWin y `busctl` con `cfg`; un instalador (WiX o Inno Setup).
-- **Costo:** semanas de trabajo, y una máquina Windows para probar. ConPTY añade algo de
-  latencia y CPU frente a un PTY de Unix. Hay que abstraer varias piezas detrás de `cfg` en
-  crates que hoy asumen Unix, y escribir un ADR que revoque "solo importa esa máquina".
+- **Qué:** `mer` ya compila y genera `mer.exe` portable en Windows mediante `release-windows.yml`
+  (ADR 0013). Queda pendiente un instalador nativo (MSI / Inno Setup / manifiesto de Winget) y
+  pruebas de rendimiento medidas en una máquina Windows real.
 
 ## Dependencias con aviso de "sin mantenimiento"
 

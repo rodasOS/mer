@@ -11,10 +11,11 @@ trabajo que no estás usando.
 [![Audit](https://github.com/rodasOS/mer/actions/workflows/audit.yml/badge.svg)](https://github.com/rodasOS/mer/actions/workflows/audit.yml)
 [![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-blue.svg)](LICENSE)
 
-> **Estado del proyecto.** `mer` es un proyecto personal, en desarrollo (versión 0.1). Está
-> hecho y probado en **Fedora 44, KDE Plasma sobre Wayland, GPU AMD (RADV)**. Hay paquetes
-> `.rpm` y `.deb` para Linux x86-64 (con soporte de Wayland y de X11, este último sin probar en
-> uso real); no hay versión para macOS ni Windows. Puede haber aristas: ver
+> **Estado del proyecto.** `mer` es un proyecto personal, en desarrollo (versión 0.1). Su entorno
+> principal de desarrollo y pruebas es **Fedora 44, KDE Plasma sobre Wayland, GPU AMD (RADV)**.
+> Hay paquetes `.rpm` y `.deb` para Linux x86-64 (Wayland y X11) y un ejecutable portable
+> `mer-windows-x86_64.exe` para **Windows 10/11** (DirectX 11 + ConPTY, compilado en GitHub
+> Actions, ADR 0013); no hay versión para macOS. Puede haber aristas: ver
 > [Límites conocidos](#límites-conocidos).
 
 **Contenido:** [Qué hace](#qué-hace) · [Instalación](#instalación) · [Uso](#uso) ·

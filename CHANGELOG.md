@@ -6,6 +6,13 @@ usa versionado semántico mientras no llegue a 1.0, las versiones `0.x` pueden c
 ## [Sin publicar]
 
 ### Añadido
+- **Soporte nativo para Windows (`x86_64-pc-windows-msvc`, ADR 0013)**: compila y genera
+  `mer.exe` mediante GitHub Actions (`release-windows.yml` y job Windows en `ci.yml`). Usa GPUI
+  sobre DirectX 11 + DirectWrite con barra de título sin bordes y Snap Layouts de Windows 11,
+  ConPTY dirigido por eventos con IOCP (`polling`), IPC sobre sockets `AF_UNIX` nativos de Windows
+  (`v1` JSON + `v2` CBOR para Mobile Bridge), detección de procesos hijos vía Toolhelp32,
+  integración de shell para PowerShell (`mer shell-init pwsh`), soporte de `fnm` y `nvm-windows`,
+  y audio asíncrono con Win32 `PlaySoundW`, sin ningún costo adicional en Linux.
 - **Inspector Git (`Changes` / `Files`) y visor de Diff con resaltado de sintaxis**: pestañas
   `Spaces | Changes | Files` en el sidebar, chip `±N` en la barra superior, separación de
   **Staged** y **Worktree** (con `+`, `−`, `↺` con confirmación, y caja de commit), explorador
