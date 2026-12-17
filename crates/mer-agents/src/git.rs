@@ -81,7 +81,13 @@ pub fn parse_branches(stdout: &str) -> Vec<String> {
 /// Local branches of the repository at `cwd`, most recently committed first. Empty when there
 /// is no repository or no `git`. Starts a process: call it off the interface thread.
 pub fn list_branches(cwd: &Path) -> Vec<String> {
-    let output = Command::new("git")
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd
         .arg("-C")
         .arg(cwd)
         .args(["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads"])
@@ -161,8 +167,15 @@ mod tests {
 
     #[test]
     fn switching_quotes_the_branch() {
-        assert_eq!(switch_input("develop").as_deref(), Some("\u{15}git switch develop\r"));
-        assert_eq!(switch_input("it's odd").as_deref(), Some("\u{15}git switch 'it'\\''s odd'\r"));
+        let clear = crate::CLEAR_LINE;
+        assert_eq!(
+            switch_input("develop").as_deref(),
+            Some(format!("{clear}git switch develop\r").as_str())
+        );
+        assert_eq!(
+            switch_input("it's odd").as_deref(),
+            Some(format!("{clear}git switch 'it'\\''s odd'\r").as_str())
+        );
         assert_eq!(switch_input("bad\nname"), None);
     }
 

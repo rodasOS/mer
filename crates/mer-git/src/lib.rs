@@ -21,3 +21,16 @@ pub use ops::{
 pub use search::{TextMatch, search_files, search_text};
 pub use status::{DiffScope, FileKind, RepoStatus, StatusEntry, parse_porcelain_v2_z, read_status};
 pub use tree::{FilePreview, GitBadge, TreeEntry, list_dir, read_file_preview};
+
+/// Builds a background [`std::process::Command`] that never flashes a console window on Windows.
+pub(crate) fn bg_command(program: &str) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}

@@ -37,5 +37,8 @@ pub use quick_action::{
     ACTION_DEDUP_CAPACITY, ActionDeduplicator, QuickActionError, quick_action_bytes,
 };
 pub use registry::{AgentRegistry, AgentRule, display_name};
-pub use shell::{ZSHRC_LINE, command_input, patch_zshrc, zsh_init_script};
+pub use shell::{
+    CLEAR_LINE, PWSH_PROFILE_LINE, ZSHRC_LINE, command_input, patch_pwsh_profile, patch_zshrc,
+    pwsh_init_script, zsh_init_script,
+};
 pub use state::{AgentKey, AgentStatus, HookKind, reports_turn_start};

@@ -123,30 +123,59 @@ impl NodeManager {
         if let Some(dir) = reported {
             return Some(dir.to_owned());
         }
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = std::env::var_os("HOME");
+        #[cfg(windows)]
+        let home = home.or_else(|| std::env::var_os("USERPROFILE"));
+        let home = home.map(PathBuf::from);
         match self {
-            Self::Nvm => std::env::var_os("NVM_DIR")
-                .map(PathBuf::from)
-                .or_else(|| home.map(|home| home.join(".nvm"))),
+            Self::Nvm => {
+                let nvm_dir = std::env::var_os("NVM_DIR");
+                #[cfg(windows)]
+                let nvm_dir = nvm_dir.or_else(|| std::env::var_os("NVM_HOME"));
+                let nvm_dir = nvm_dir.map(PathBuf::from);
+                #[cfg(windows)]
+                let nvm_dir = nvm_dir.or_else(|| {
+                    std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("nvm"))
+                });
+                nvm_dir.or_else(|| home.map(|home| home.join(".nvm")))
+            }
             Self::Fnm => std::env::var_os("FNM_DIR").map(PathBuf::from).or_else(|| {
-                // Older fnm used `~/.fnm`; current ones follow XDG.
-                let legacy = home.as_ref().map(|home| home.join(".fnm")).filter(|dir| dir.is_dir());
-                legacy
-                    .or_else(|| {
-                        std::env::var_os("XDG_DATA_HOME").map(|data| Path::new(&data).join("fnm"))
-                    })
-                    .or_else(|| home.map(|home| home.join(".local/share/fnm")))
+                #[cfg(windows)]
+                {
+                    std::env::var_os("APPDATA")
+                        .map(|dir| PathBuf::from(dir).join("fnm"))
+                        .filter(|dir| dir.is_dir())
+                        .or_else(|| {
+                            std::env::var_os("LOCALAPPDATA")
+                                .map(|dir| PathBuf::from(dir).join("fnm"))
+                        })
+                }
+                #[cfg(not(windows))]
+                {
+                    // Older fnm used `~/.fnm`; current ones follow XDG.
+                    let legacy =
+                        home.as_ref().map(|home| home.join(".fnm")).filter(|dir| dir.is_dir());
+                    legacy
+                        .or_else(|| {
+                            std::env::var_os("XDG_DATA_HOME")
+                                .map(|data| Path::new(&data).join("fnm"))
+                        })
+                        .or_else(|| home.map(|home| home.join(".local/share/fnm")))
+                }
             }),
         }
     }
 
     /// Installed versions, newest first. Empty when the manager is not there.
     pub fn installed_versions(self, dir: &Path) -> Vec<String> {
-        let folder = match self {
-            Self::Nvm => "versions/node",
-            Self::Fnm => "node-versions",
+        let entries = match self {
+            Self::Nvm => {
+                let posix = dir.join("versions/node");
+                if posix.is_dir() { fs::read_dir(posix) } else { fs::read_dir(dir) }
+            }
+            Self::Fnm => fs::read_dir(dir.join("node-versions")),
         };
-        let Ok(entries) = fs::read_dir(dir.join(folder)) else { return Vec::new() };
+        let Ok(entries) = entries else { return Vec::new() };
         sort_versions(entries.flatten().filter_map(|entry| entry.file_name().into_string().ok()))
     }
 
@@ -283,13 +312,14 @@ mod tests {
 
     #[test]
     fn using_a_version_types_the_managers_use_command() {
+        let clear = crate::CLEAR_LINE;
         assert_eq!(
             NodeManager::Nvm.use_input("v24.15.0").as_deref(),
-            Some("\u{15}nvm use v24.15.0\r")
+            Some(format!("{clear}nvm use v24.15.0\r").as_str())
         );
         assert_eq!(
             NodeManager::Fnm.use_input("v24.15.0").as_deref(),
-            Some("\u{15}fnm use v24.15.0\r")
+            Some(format!("{clear}fnm use v24.15.0\r").as_str())
         );
         assert_eq!(NodeManager::Fnm.install_hint("22"), "fnm install 22");
     }

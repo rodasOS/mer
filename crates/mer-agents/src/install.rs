@@ -1,8 +1,9 @@
 //! Safe editing of the user's own files (`~/.claude/settings.json`, `~/.codex/config.toml`,
 //! `~/.zshrc`) and quoting of the command that goes into them.
 
-use std::fs::{self, OpenOptions, Permissions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -50,15 +51,24 @@ pub fn backup_once(path: &Path) -> io::Result<bool> {
 /// Any i/o error; the original file is untouched if one happens before the rename.
 pub fn replace_file(path: &Path, text: &str, new_file_mode: u32) -> io::Result<()> {
     let target = real_path(path);
-    let mode =
-        fs::metadata(&target).map_or(new_file_mode, |meta| meta.permissions().mode() & 0o7777);
     let temporary = PathBuf::from(format!("{}.tmp-mer", target.display()));
     let _ = fs::remove_file(&temporary);
     let written = (|| {
-        let mut file =
-            OpenOptions::new().write(true).create_new(true).mode(mode).open(&temporary)?;
-        // `mode()` is filtered by the umask on creation; set the exact bits.
-        file.set_permissions(Permissions::from_mode(mode))?;
+        #[cfg(unix)]
+        let mut file = {
+            let mode = fs::metadata(&target)
+                .map_or(new_file_mode, |meta| meta.permissions().mode() & 0o7777);
+            let file =
+                OpenOptions::new().write(true).create_new(true).mode(mode).open(&temporary)?;
+            // `mode()` is filtered by the umask on creation; set the exact bits.
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+            file
+        };
+        #[cfg(not(unix))]
+        let mut file = {
+            let _ = new_file_mode;
+            OpenOptions::new().write(true).create_new(true).open(&temporary)?
+        };
         file.write_all(text.as_bytes())?;
         file.sync_all()
     })();
@@ -71,10 +81,12 @@ pub fn replace_file(path: &Path, text: &str, new_file_mode: u32) -> io::Result<(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::process::Command;
 
     use super::*;
 
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).expect("exists").permissions().mode() & 0o777
     }
@@ -93,6 +105,7 @@ mod tests {
         assert_eq!(shell_quote("a=b"), "a=b");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_quoted_path_reads_back_as_one_word_in_a_real_shell() {
         for hostile in [
@@ -114,21 +127,25 @@ mod tests {
     }
 
     #[test]
-    fn an_existing_private_file_stays_private_and_a_new_one_gets_the_given_mode() {
+    fn replacing_a_file_updates_content_and_cleans_up_temp_file() {
         let dir = tempfile::tempdir().expect("temp dir");
         let existing = dir.path().join("settings.json");
         fs::write(&existing, "old").expect("writes");
-        fs::set_permissions(&existing, Permissions::from_mode(0o600)).expect("chmod");
+        #[cfg(unix)]
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o600)).expect("chmod");
         replace_file(&existing, "new", 0o644).expect("replaces");
         assert_eq!(fs::read_to_string(&existing).expect("reads"), "new");
+        #[cfg(unix)]
         assert_eq!(mode(&existing), 0o600);
 
         let created = dir.path().join("fresh.toml");
         replace_file(&created, "x", 0o600).expect("creates");
+        #[cfg(unix)]
         assert_eq!(mode(&created), 0o600);
         assert!(!dir.path().join("fresh.toml.tmp-mer").exists(), "no temporary file is left");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_file_stays_a_symlink_and_its_target_changes() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -149,10 +166,12 @@ mod tests {
         assert!(!backup_once(&file).expect("nothing to back up"));
 
         fs::write(&file, "original").expect("writes");
-        fs::set_permissions(&file, Permissions::from_mode(0o600)).expect("chmod");
+        #[cfg(unix)]
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("chmod");
         assert!(backup_once(&file).expect("backs up"));
         let backup = dir.path().join("config.toml.bak-mer");
         assert_eq!(fs::read_to_string(&backup).expect("reads"), "original");
+        #[cfg(unix)]
         assert_eq!(mode(&backup), 0o600);
 
         fs::write(&file, "patched by mer").expect("writes");

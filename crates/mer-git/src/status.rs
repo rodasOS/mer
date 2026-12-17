@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Which side of git a diff or status entry belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -180,7 +180,7 @@ pub fn parse_porcelain_v2_z(bytes: &[u8]) -> ParsedStatus {
 
 /// Resolves the repository root and git directory for `cwd`, returning `None` outside a repo.
 pub fn repo_paths(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
-    let output = Command::new("git")
+    let output = crate::bg_command("git")
         .arg("--no-optional-locks")
         .arg("-C")
         .arg(cwd)
@@ -203,7 +203,7 @@ pub fn repo_paths(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
 /// Reads the repository status for `cwd`. Starts `git`: call off the UI thread.
 pub fn read_status(cwd: &Path) -> Option<RepoStatus> {
     let (root, git_dir) = repo_paths(cwd)?;
-    let output = Command::new("git")
+    let output = crate::bg_command("git")
         .arg("--no-optional-locks")
         .arg("-C")
         .arg(&root)
@@ -230,6 +230,7 @@ pub fn read_status(cwd: &Path) -> Option<RepoStatus> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::process::Command;
 
     use super::*;
 

@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use crate::status::DiffScope;
 use crate::tree::{FilePreview, read_file_preview};
@@ -556,7 +556,7 @@ pub fn read_file_diff(root: &Path, path: &str, scope: DiffScope, full: bool) -> 
     if scope == DiffScope::Untracked {
         return build_untracked_diff(root, path, full);
     }
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::bg_command("git");
     cmd.arg("--no-optional-locks").arg("-C").arg(root).args([
         "diff",
         "--no-ext-diff",

@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::fs;
 
 /// The fields of `/proc/<pid>/stat` we care about.
@@ -32,6 +33,7 @@ pub struct ForegroundProcess {
 
 /// What is running in the foreground of the terminal whose shell is `shell_pid`.
 /// `None` when the shell itself is in the foreground (nothing running) or on any read error.
+#[cfg(unix)]
 pub fn foreground(shell_pid: u32) -> Option<ForegroundProcess> {
     let shell = parse_stat(&fs::read_to_string(format!("/proc/{shell_pid}/stat")).ok()?)?;
     let foreground_group = u32::try_from(shell.tpgid).ok()?;
@@ -48,6 +50,120 @@ pub fn foreground(shell_pid: u32) -> Option<ForegroundProcess> {
         .map(|part| String::from_utf8_lossy(part).into_owned())
         .collect();
     Some(ForegroundProcess { pid, comm, cmdline })
+}
+
+/// What is running in the foreground of the terminal whose shell is `shell_pid` on Windows.
+///
+/// Uses a single Win32 Toolhelp32 process snapshot (microseconds, no external processes) and
+/// follows child links from `shell_pid`, skipping `ConPTY` helper processes (`conhost.exe`,
+/// `OpenConsole.exe`), to find the deepest active descendant.
+#[cfg(windows)]
+pub fn foreground(shell_pid: u32) -> Option<ForegroundProcess> {
+    if shell_pid == 0 {
+        return None;
+    }
+    let processes = snapshot_processes()?;
+    find_deepest_child(shell_pid, &processes)
+}
+
+#[cfg(windows)]
+fn is_console_helper(name: &str) -> bool {
+    name.eq_ignore_ascii_case("conhost.exe") || name.eq_ignore_ascii_case("openconsole.exe")
+}
+
+#[cfg(windows)]
+fn find_deepest_child(
+    shell_pid: u32,
+    processes: &[(u32, u32, String)],
+) -> Option<ForegroundProcess> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    let mut children: HashMap<u32, Vec<(u32, &str)>> = HashMap::new();
+    for (pid, ppid, name) in processes {
+        if !is_console_helper(name) {
+            children.entry(*ppid).or_default().push((*pid, name.as_str()));
+        }
+    }
+
+    let mut queue = VecDeque::new();
+    let mut visited = HashSet::new();
+    visited.insert(shell_pid);
+    if let Some(direct) = children.get(&shell_pid) {
+        for &(pid, name) in direct {
+            if visited.insert(pid) {
+                queue.push_back((pid, name, 1usize));
+            }
+        }
+    }
+
+    let mut best: Option<(u32, &str, usize)> = None;
+    while let Some((pid, name, depth)) = queue.pop_front() {
+        if best.is_none_or(|(_, _, best_depth)| depth >= best_depth) {
+            best = Some((pid, name, depth));
+        }
+        if let Some(next) = children.get(&pid) {
+            for &(child_pid, child_name) in next {
+                if visited.insert(child_pid) {
+                    queue.push_back((child_pid, child_name, depth + 1));
+                }
+            }
+        }
+    }
+
+    let (pid, name, _) = best?;
+    let comm = strip_windows_exe(name).to_owned();
+    Some(ForegroundProcess { pid, cmdline: vec![comm.clone()], comm })
+}
+
+#[cfg(windows)]
+fn snapshot_processes() -> Option<Vec<(u32, u32, String)>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid snapshot handle returned by `CreateToolhelp32Snapshot`.
+            #[allow(unsafe_code)]
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    // SAFETY: `CreateToolhelp32Snapshot` with `TH32CS_SNAPPROCESS` takes no pointers and returns
+    // `INVALID_HANDLE_VALUE` on failure.
+    #[allow(unsafe_code)]
+    let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return None;
+    }
+    let _guard = HandleGuard(handle);
+
+    let mut entry: PROCESSENTRY32W =
+        // SAFETY: `PROCESSENTRY32W` is a plain C struct of integers and fixed-size arrays.
+        #[allow(unsafe_code)]
+        unsafe { std::mem::zeroed() };
+    entry.dwSize = u32::try_from(std::mem::size_of::<PROCESSENTRY32W>()).ok()?;
+
+    let mut out = Vec::new();
+    // SAFETY: `handle` is valid and `entry.dwSize` is initialized to `size_of::<PROCESSENTRY32W>()`.
+    #[allow(unsafe_code)]
+    let mut ok = unsafe { Process32FirstW(handle, &raw mut entry) } != 0;
+    while ok {
+        let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+        out.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
+        // SAFETY: `handle` is valid and `entry` remains initialized.
+        #[allow(unsafe_code)]
+        {
+            ok = unsafe { Process32NextW(handle, &raw mut entry) } != 0;
+        }
+    }
+    Some(out)
 }
 
 /// Prefix of the title the shell integration sends just before running a command
@@ -104,8 +220,18 @@ pub fn context_from_title(title: &str) -> Option<ShellReport> {
     })
 }
 
+fn strip_windows_exe(name: &str) -> &str {
+    for suffix in [".exe", ".EXE", ".cmd", ".CMD", ".bat", ".BAT"] {
+        if let Some(stem) = name.strip_suffix(suffix) {
+            return stem;
+        }
+    }
+    name
+}
+
 /// Programs that only host a script: the script is what the user thinks of as "the program".
 fn is_interpreter(name: &str) -> bool {
+    let name = strip_windows_exe(name);
     matches!(name, "node" | "nodejs" | "bun" | "deno" | "ruby" | "perl" | "php")
         || name
             .strip_prefix("python")
@@ -113,7 +239,7 @@ fn is_interpreter(name: &str) -> bool {
 }
 
 fn base_name(path: &str) -> &str {
-    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
+    path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
 /// The longest label we keep, in characters.
@@ -162,7 +288,9 @@ pub fn program_label(comm: &str, cmdline: &[String]) -> String {
 
 /// Absolute paths in arguments are noise in a tab title: keep the last component.
 fn shorten_arg(arg: &str) -> String {
-    if arg.starts_with('/') { base_name(arg).to_owned() } else { arg.to_owned() }
+    let is_win_abs =
+        arg.as_bytes().get(1) == Some(&b':') && matches!(arg.as_bytes().get(2), Some(b'\\' | b'/'));
+    if arg.starts_with('/') || is_win_abs { base_name(arg).to_owned() } else { arg.to_owned() }
 }
 
 #[cfg(test)]

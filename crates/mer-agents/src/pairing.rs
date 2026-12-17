@@ -9,7 +9,11 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use mer_bridge_proto::PairingPayload;
 use sha2::{Digest as _, Sha256};
 
+/// Default location of the OpenSSH Ed25519 host public key.
+#[cfg(windows)]
+pub const DEFAULT_SSH_HOST_PUBKEY: &str = r"C:\ProgramData\ssh\ssh_host_ed25519_key.pub";
 /// Default location of the OpenSSH Ed25519 host public key on Fedora / Linux.
+#[cfg(not(windows))]
 pub const DEFAULT_SSH_HOST_PUBKEY: &str = "/etc/ssh/ssh_host_ed25519_key.pub";
 
 /// Why local LAN pairing metadata could not be assembled.
@@ -67,12 +71,22 @@ pub fn detect_lan_ipv4() -> Option<Ipv4Addr> {
 /// Reads the local machine hostname cleanly from `/etc/hostname` or environment.
 #[must_use]
 pub fn local_hostname() -> String {
-    std::fs::read_to_string("/etc/hostname")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| "linux-host".to_owned())
+    #[cfg(windows)]
+    {
+        std::env::var("COMPUTERNAME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "windows-host".to_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::read_to_string("/etc/hostname")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| "linux-host".to_owned())
+    }
 }
 
 /// Assembles a public, secret-free [`PairingPayload`] for this host.
@@ -81,6 +95,7 @@ pub fn build_local_pairing(port: u16, ttl_secs: u64) -> Result<PairingPayload, P
     let host_fp = ssh_host_fingerprint(Path::new(DEFAULT_SSH_HOST_PUBKEY))?;
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
+        .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_else(|_| "user".to_owned());
     let machine = local_hostname();
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());

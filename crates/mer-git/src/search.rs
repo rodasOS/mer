@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Maximum characters kept per matching line preview (prevents minified lines from bloating UI).
 const MAX_LINE_CHARS: usize = 180;
@@ -83,7 +83,7 @@ pub fn search_text(root: &Path, query: &str, show_hidden: bool, limit: usize) ->
 }
 
 fn list_all_files_rg(root: &Path, show_hidden: bool) -> Option<Vec<String>> {
-    let mut cmd = Command::new("rg");
+    let mut cmd = crate::bg_command("rg");
     cmd.current_dir(root)
         .args(["--files", "--color=never", "--no-messages"])
         .stdin(Stdio::null())
@@ -102,7 +102,8 @@ fn list_all_files_rg(root: &Path, show_hidden: bool) -> Option<Vec<String>> {
         stdout
             .lines()
             .filter(|l| !l.is_empty())
-            .map(|l| l.strip_prefix("./").unwrap_or(l).to_owned())
+            .map(|l| l.strip_prefix("./").or_else(|| l.strip_prefix(".\\")).unwrap_or(l))
+            .map(|l| l.replace('\\', "/"))
             .collect(),
     )
 }
@@ -151,7 +152,7 @@ fn search_text_rg(
     show_hidden: bool,
     limit: usize,
 ) -> Option<Vec<TextMatch>> {
-    let mut cmd = Command::new("rg");
+    let mut cmd = crate::bg_command("rg");
     cmd.current_dir(root)
         .args([
             "--fixed-strings",

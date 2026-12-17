@@ -3,10 +3,10 @@
 use std::fs;
 use std::io::Write as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
+    let output = crate::bg_command("git")
         .arg("-C")
         .arg(root)
         .args(args)
@@ -79,7 +79,7 @@ pub fn discard_all(root: &Path) -> Result<(), String> {
 /// Applies a single-hunk patch to the index (`cached = true`) or worktree (`cached = false`),
 /// optionally in reverse (`reverse = true`).
 pub fn apply_hunk(root: &Path, patch: &str, cached: bool, reverse: bool) -> Result<(), String> {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::bg_command("git");
     cmd.arg("-C").arg(root).arg("apply").arg("--unidiff-zero");
     if cached {
         cmd.arg("--cached");
@@ -116,6 +116,8 @@ pub fn commit(root: &Path, message: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
     use super::*;
     use crate::diff::read_file_diff;
     use crate::status::{DiffScope, read_status};
