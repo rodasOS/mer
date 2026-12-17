@@ -52,9 +52,8 @@ fn windows_shell_candidates() -> Vec<PathBuf> {
         out.push(PathBuf::from(local).join("Microsoft").join("WindowsApps").join("pwsh.exe"));
     }
     // Windows PowerShell 5.1, then Command Prompt, then Git Bash and WSL.
-    let sys_root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let sys_root =
+        std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
     out.push(
         sys_root.join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe"),
     );

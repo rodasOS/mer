@@ -121,8 +121,7 @@ fn resolve_windows_sound(sound: &str) -> Option<PathBuf> {
         dirs.push(PathBuf::from(home).join("Sounds"));
     }
     let media = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
         .join("Media");
     dirs.push(media.clone());
     let refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
