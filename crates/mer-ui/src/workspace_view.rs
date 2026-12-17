@@ -43,7 +43,7 @@ use crate::terminal_view::{PaneLaunch, TerminalEvent, TerminalView};
 use crate::theme::{Palette, accent_color, with_alpha};
 use crate::tooltip;
 
-const UI_FONT: &str = "Inter";
+const UI_FONT: &str = mer_config::DEFAULT_UI_FONT;
 const SIDEBAR_WIDTH: f32 = 220.0;
 /// Limits of the width the user can give the sidebar, and the width under which letting go
 /// folds it into the rail.

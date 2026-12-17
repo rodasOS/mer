@@ -221,7 +221,7 @@ mod tests {
         let l = load(&p);
         assert!(l.warnings.is_empty());
         assert_eq!(l.config.appearance.theme, "latte");
-        assert_eq!(l.config.appearance.ui_font, "Inter");
+        assert_eq!(l.config.appearance.ui_font, crate::DEFAULT_UI_FONT);
         assert_eq!(l.config.terminal.scrollback, 10_000);
     }
 
