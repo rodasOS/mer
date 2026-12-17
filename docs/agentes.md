@@ -14,6 +14,7 @@ Reglas incluidas:
 
 | Agente | Se reconoce por |
 |---|---|
+| Google Antigravity | `agy`, `antigravity`, `antigravity-cli` |
 | Claude Code | `claude`, `@anthropic-ai/claude-code` |
 | Codex CLI | `codex`, `@openai/codex` |
 | Gemini CLI | `gemini` |
@@ -31,6 +32,11 @@ evento al socket de la instancia que corre.
 
 | Agente | Evento | Estado en `mer` |
 |---|---|---|
+| Google Antigravity | `SessionStart` | inicia o reanuda la sesión (inactivo) |
+| Google Antigravity | `PreInvocation` | trabajando |
+| Google Antigravity | `PreToolUse` (`ask_question`) | esperando tu respuesta |
+| Google Antigravity | `PostToolUse` (`ask_question`) | trabajando (tras responder la pregunta) |
+| Google Antigravity | `Stop` | terminado (o inactivo si `USER_CANCELED`) |
 | Claude Code | `UserPromptSubmit` | trabajando |
 | Claude Code | `PostToolUse` | trabajando (vuelve a este estado tras aprobar un permiso) |
 | Claude Code | `Notification` (`permission_prompt`, `elicitation_dialog`) | esperando tu respuesta |
@@ -58,6 +64,7 @@ Con la detección por proceso, Gemini CLI y opencode se muestran sin estado deta
 En **Ajustes → Agents** hay un botón *Preview install…* por agente. Antes de tocar nada
 muestra exactamente qué va a cambiar en:
 
+- `~/.gemini/config/hooks.json` (Google Antigravity),
 - `~/.claude/settings.json` (Claude Code), o
 - `~/.codex/config.toml` (Codex CLI; si ya tienes un `notify` propio, `mer` no lo pisa).
 

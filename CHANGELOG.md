@@ -6,6 +6,14 @@ usa versionado semántico mientras no llegue a 1.0, las versiones `0.x` pueden c
 ## [Sin publicar]
 
 ### Añadido
+- **Inspector Git (`Changes` / `Files`) y visor de Diff con resaltado de sintaxis**: pestañas
+  `Spaces | Changes | Files` en el sidebar, chip `±N` en la barra superior, separación de
+  **Staged** y **Worktree** (con `+`, `−`, `↺` con confirmación, y caja de commit), explorador
+  perezoso de carpetas con vista previa, y visor de diff virtualizado (**Unified** / **Side-by-Side**,
+  resaltado intra-línea, stage/discard por hunk, expansión a ancho completo y cierre con `Esc`).
+  El resaltado de sintaxis usa los colores ANSI del tema activo de `mer` sin dependencias externas;
+  en **Ajustes → Performance** se controla con `terminal.git_inspector` y `terminal.git_watch_index`
+  (ADR 0012).
 - **Soporte para fnm** en el chip de node y su lista, y **gestor por defecto**. Ajustes → Terminal →
   *Node version manager* (`terminal.node_manager = "fnm" | "nvm"`) elige cuál seguir; elegir escribe
   `fnm use …` o `nvm use …`. Sin costo nuevo: el prompt manda una expansión más de zsh y `mer` solo

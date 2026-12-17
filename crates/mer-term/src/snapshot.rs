@@ -88,6 +88,53 @@ fn is_blank(cell: &Cell) -> bool {
 
 /// Everything in the grid, top of scrollback to the last non-empty line.
 pub fn snapshot_ansi<T: EventListener>(term: &Term<T>) -> String {
+    snapshot_ansi_range(term, None)
+}
+
+/// Up to `max_lines` trailing lines of scrollback plus screen as ANSI text.
+pub fn snapshot_ansi_tail<T: EventListener>(term: &Term<T>, max_lines: u16) -> String {
+    snapshot_ansi_range(term, Some(usize::from(max_lines.max(1))))
+}
+
+/// Compresses ANSI snapshot text with zstd (fast level 3) for wire transfer.
+pub fn compress_zstd(ansi: &str) -> std::io::Result<Vec<u8>> {
+    zstd::encode_all(ansi.as_bytes(), 3)
+}
+
+/// Last `count` non-empty plain-text lines (without ANSI codes) for agent card previews.
+pub fn preview_lines<T: EventListener>(term: &Term<T>, count: usize) -> Vec<String> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let grid = term.grid();
+    let columns = grid.columns();
+    let top = grid.topmost_line().0;
+    let bottom = grid.bottommost_line().0;
+    let mut lines = Vec::with_capacity(count);
+    for line in (top..=bottom).rev() {
+        let row = &grid[Line(line)];
+        let text: String = (0..columns)
+            .filter_map(|col| {
+                let cell = &row[Column(col)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    return None;
+                }
+                Some(if cell.c == '\0' { ' ' } else { cell.c })
+            })
+            .collect();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            lines.push(trimmed.chars().take(160).collect());
+            if lines.len() >= count {
+                break;
+            }
+        }
+    }
+    lines.reverse();
+    lines
+}
+
+fn snapshot_ansi_range<T: EventListener>(term: &Term<T>, max_lines: Option<usize>) -> String {
     let grid = term.grid();
     let columns = grid.columns();
     let top = grid.topmost_line().0;
@@ -100,10 +147,18 @@ pub fn snapshot_ansi<T: EventListener>(term: &Term<T>) -> String {
         return String::new();
     };
 
+    let start_line = match max_lines {
+        Some(limit) => {
+            let span = i32::try_from(limit.saturating_sub(1)).unwrap_or(i32::MAX);
+            top.max(last_used.saturating_sub(span))
+        }
+        None => top,
+    };
+
     // About half of each line is text once trailing blanks are trimmed.
-    let rows = usize::try_from(last_used - top + 1).unwrap_or(0);
+    let rows = usize::try_from(last_used - start_line + 1).unwrap_or(0);
     let mut out = String::with_capacity(rows * (columns / 2 + 1));
-    for line in top..=last_used {
+    for line in start_line..=last_used {
         let row = &grid[Line(line)];
         let used =
             (0..columns).rev().find(|&col| !is_blank(&row[Column(col)])).map_or(0, |c| c + 1);

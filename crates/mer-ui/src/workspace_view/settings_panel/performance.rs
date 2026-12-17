@@ -16,17 +16,26 @@ fn set_optional(config: &mut Config, on: bool) {
     config.terminal.scrollbar = on;
     config.terminal.context_chips = on;
     config.terminal.node_version_hint = on;
+    config.terminal.git_inspector = on;
+    config.terminal.git_watch_index = on;
 }
 
 /// All of them are `on`.
 fn all_optional_are(config: &Config, on: bool) -> bool {
     let terminal = &config.terminal;
-    [terminal.scrollbar, terminal.context_chips, terminal.node_version_hint]
-        .into_iter()
-        .all(|value| value == on)
+    [
+        terminal.scrollbar,
+        terminal.context_chips,
+        terminal.node_version_hint,
+        terminal.git_inspector,
+        terminal.git_watch_index,
+    ]
+    .into_iter()
+    .all(|value| value == on)
 }
 
 impl WorkspaceView {
+    #[allow(clippy::too_many_lines)] // flat list of optional performance toggles
     pub(super) fn render_performance(
         &self,
         ui: Ui,
@@ -94,9 +103,9 @@ impl WorkspaceView {
             setting_row(
                 ui,
                 "Git and node chips",
-                "The branch and node version under each terminal, with a list to switch them. \
-                 Cost: one tiny read when a prompt arrives, in the background. Needs the zsh \
-                 integration (Agents)",
+                "The branch and node version in the top bar for the active terminal, with a list \
+                 to switch them. Cost: one tiny read when a prompt arrives, in the background. \
+                 Needs the zsh integration (Agents)",
                 self.toggle(
                     ui,
                     "context-chips",
@@ -119,6 +128,32 @@ impl WorkspaceView {
                     cx,
                 ),
             ),
+            setting_row(
+                ui,
+                "Git inspector and diff viewer",
+                "Changes (staged and worktree), Files explorer, and the top-bar badge. Cost: one \
+                 background git status (~23 ms) when open or on prompt; 0 while closed",
+                self.toggle(
+                    ui,
+                    "git-inspector",
+                    config.terminal.git_inspector,
+                    |c| c.terminal.git_inspector = !c.terminal.git_inspector,
+                    cx,
+                ),
+            ),
+            setting_row(
+                ui,
+                "Watch git index while open",
+                "Refreshes Changes and the open diff when .git/index or .git/HEAD changes outside \
+                 the shell. Cost: 2 inotify watches only while Changes or a diff is open; 0 idle CPU",
+                self.toggle(
+                    ui,
+                    "git-watch-index",
+                    config.terminal.git_watch_index,
+                    |c| c.terminal.git_watch_index = !c.terminal.git_watch_index,
+                    cx,
+                ),
+            ),
         ]
     }
 }
@@ -135,6 +170,7 @@ mod tests {
         assert!(all_optional_are(&config, false));
         assert!(!config.terminal.scrollbar && !config.terminal.context_chips);
         assert!(!config.terminal.node_version_hint);
+        assert!(!config.terminal.git_inspector && !config.terminal.git_watch_index);
         config.terminal.scrollbar = true;
         assert!(!all_optional_are(&config, true) && !all_optional_are(&config, false));
         set_optional(&mut config, true);

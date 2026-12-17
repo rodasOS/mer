@@ -58,6 +58,71 @@ pub fn parse_codex_payload(json_text: &str) -> Option<(HookKind, Option<String>)
     }
 }
 
+/// Google Antigravity passes a JSON object on stdin with `hookEventName` and `conversationId`.
+pub fn parse_antigravity_payload(json_text: &str) -> Option<(HookKind, Option<String>)> {
+    let value: Value = serde_json::from_str(json_text).ok()?;
+    let session = value.get("conversationId").and_then(Value::as_str).map(str::to_owned);
+    let kind = match value.get("hookEventName")?.as_str()? {
+        "SessionStart" => HookKind::SessionStart,
+        "PreInvocation" | "PostToolUse" => HookKind::Working,
+        "PreToolUse" => {
+            let tool = value.get("toolCall").and_then(|t| t.get("name")).and_then(Value::as_str);
+            if tool == Some("ask_question") { HookKind::Waiting } else { return None }
+        }
+        "Stop" => {
+            let reason = value.get("terminationReason").and_then(Value::as_str);
+            if reason == Some("USER_CANCELED") { HookKind::SessionStart } else { HookKind::Done }
+        }
+        _ => return None,
+    };
+    Some((kind, session))
+}
+
+/// Returns the protojson reply Google Antigravity expects on stdout for a hook payload.
+///
+/// `PreToolUse` requires an explicit `decision` (an empty `{}` is interpreted as a denial),
+/// so `PreToolUse` always emits `{"decision":"allow"}` while other events emit `{}`.
+/// If stdin was truncated (e.g. a >1 MiB `lastUserInput`), falls back to scanning the raw
+/// text for `"hookEventName": "PreToolUse"` so large turns cannot trigger a denial.
+#[must_use]
+pub fn antigravity_hook_response(json_text: &str) -> &'static str {
+    let is_pre_tool_use = serde_json::from_str::<Value>(json_text).map_or_else(
+        |_| raw_is_pre_tool_use(json_text),
+        |v| v.get("hookEventName").and_then(Value::as_str) == Some("PreToolUse"),
+    );
+    if is_pre_tool_use { r#"{"decision":"allow"}"# } else { "{}" }
+}
+
+fn raw_is_pre_tool_use(raw: &str) -> bool {
+    const KEY: &str = "\"hookEventName\"";
+    raw.match_indices(KEY).any(|(idx, _)| {
+        raw[idx + KEY.len()..]
+            .trim_start()
+            .strip_prefix(':')
+            .is_some_and(|rest| rest.trim_start().starts_with("\"PreToolUse\""))
+    })
+}
+
+/// Adds or updates `mer`'s hooks in Antigravity's `hooks.json`. Idempotent; other keys are kept.
+pub fn patch_antigravity_hooks(
+    mut hooks: Value,
+    command: &str,
+) -> Result<(Value, bool), HookError> {
+    let root = hooks.as_object_mut().ok_or(HookError::Shape("hooks file must be an object"))?;
+    let desired = json!({
+        "SessionStart": [{ "type": "command", "command": command }],
+        "PreInvocation": [{ "type": "command", "command": command }],
+        "PreToolUse": [{ "matcher": "ask_question", "hooks": [{ "type": "command", "command": command }] }],
+        "PostToolUse": [{ "matcher": "ask_question", "hooks": [{ "type": "command", "command": command }] }],
+        "Stop": [{ "type": "command", "command": command }],
+    });
+    if root.get("mer") == Some(&desired) {
+        return Ok((hooks, false));
+    }
+    root.insert("mer".to_owned(), desired);
+    Ok((hooks, true))
+}
+
 const CLAUDE_EVENTS: [&str; 5] =
     ["SessionStart", "UserPromptSubmit", "PostToolUse", "Notification", "Stop"];
 
@@ -231,5 +296,116 @@ mod tests {
         assert_eq!(same, patched);
 
         assert!(patch_codex_config("notify = [\"other\"]\n", "/bin/mer").is_err());
+    }
+
+    #[test]
+    fn antigravity_events_map_to_hook_kinds() {
+        assert_eq!(
+            parse_antigravity_payload(
+                r#"{"hookEventName":"SessionStart","conversationId":"conv-1"}"#
+            ),
+            Some((HookKind::SessionStart, Some("conv-1".to_owned())))
+        );
+        assert_eq!(
+            parse_antigravity_payload(
+                r#"{"hookEventName":"PreInvocation","conversationId":"conv-1"}"#
+            ),
+            Some((HookKind::Working, Some("conv-1".to_owned())))
+        );
+        assert_eq!(
+            parse_antigravity_payload(
+                r#"{"hookEventName":"PreToolUse","conversationId":"conv-1","toolCall":{"name":"ask_question"}}"#
+            ),
+            Some((HookKind::Waiting, Some("conv-1".to_owned())))
+        );
+        assert_eq!(
+            parse_antigravity_payload(
+                r#"{"hookEventName":"PreToolUse","conversationId":"conv-1","toolCall":{"name":"read_file"}}"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_antigravity_payload(
+                r#"{"hookEventName":"PostToolUse","conversationId":"conv-1","toolCall":{"name":"ask_question"}}"#
+            ),
+            Some((HookKind::Working, Some("conv-1".to_owned())))
+        );
+        assert_eq!(
+            parse_antigravity_payload(
+                r#"{"hookEventName":"Stop","conversationId":"conv-1","terminationReason":"COMPLETED"}"#
+            ),
+            Some((HookKind::Done, Some("conv-1".to_owned())))
+        );
+        assert_eq!(
+            parse_antigravity_payload(
+                r#"{"hookEventName":"Stop","conversationId":"conv-1","terminationReason":"USER_CANCELED"}"#
+            ),
+            Some((HookKind::SessionStart, Some("conv-1".to_owned())))
+        );
+        assert_eq!(parse_antigravity_payload("not json"), None);
+    }
+
+    #[test]
+    fn antigravity_pre_tool_use_allows_and_other_events_emit_empty_object() {
+        assert_eq!(
+            antigravity_hook_response(
+                r#"{"hookEventName":"PreToolUse","conversationId":"conv-1","toolCall":{"name":"ask_question"}}"#
+            ),
+            r#"{"decision":"allow"}"#
+        );
+        assert_eq!(
+            antigravity_hook_response(
+                r#"{"hookEventName":"PreToolUse","toolCall":{"name":"read_file"}}"#
+            ),
+            r#"{"decision":"allow"}"#
+        );
+        for event in ["SessionStart", "PreInvocation", "PostToolUse", "Stop"] {
+            let payload = format!(r#"{{"hookEventName":"{event}","conversationId":"conv-1"}}"#);
+            assert_eq!(antigravity_hook_response(&payload), "{}", "for {event}");
+        }
+        assert_eq!(antigravity_hook_response(""), "{}");
+        assert_eq!(antigravity_hook_response("not json"), "{}");
+        // Truncated >1 MiB payloads still recognize `PreToolUse` instead of denying.
+        assert_eq!(
+            antigravity_hook_response(
+                r#"{"hookEventName": "PreToolUse", "lastUserInput": "unterminated..."#
+            ),
+            r#"{"decision":"allow"}"#
+        );
+        assert_eq!(
+            antigravity_hook_response(r#"{"hookEventName":"Stop","lastUserInput":"unterminated"#),
+            "{}"
+        );
+    }
+
+    #[test]
+    fn antigravity_patch_adds_updates_and_preserves_other_hooks() {
+        let command = "/bin/mer hook --agent antigravity";
+        let (patched, changed) = patch_antigravity_hooks(json!({}), command).expect("patches");
+        assert!(changed);
+        assert_eq!(patched["mer"]["SessionStart"][0]["command"], command);
+        assert_eq!(patched["mer"]["PreToolUse"][0]["matcher"], "ask_question");
+        assert_eq!(patched["mer"]["PostToolUse"][0]["matcher"], "ask_question");
+
+        let existing = json!({
+            "user-hooks": { "Stop": [{ "type": "command", "command": "echo hi" }] }
+        });
+        let (patched, changed) = patch_antigravity_hooks(existing, command).expect("patches");
+        assert!(changed);
+        assert_eq!(patched["user-hooks"]["Stop"][0]["command"], "echo hi");
+        assert_eq!(patched["mer"]["Stop"][0]["command"], command);
+
+        let (again, changed_again) =
+            patch_antigravity_hooks(patched.clone(), command).expect("idempotent");
+        assert!(!changed_again);
+        assert_eq!(again, patched);
+
+        let new_command = "/usr/local/bin/mer hook --agent antigravity";
+        let (updated, changed_update) =
+            patch_antigravity_hooks(patched, new_command).expect("updates command");
+        assert!(changed_update);
+        assert_eq!(updated["mer"]["Stop"][0]["command"], new_command);
+
+        assert!(patch_antigravity_hooks(json!([]), command).is_err());
     }
 }

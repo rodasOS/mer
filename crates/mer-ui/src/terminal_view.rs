@@ -627,6 +627,45 @@ impl TerminalView {
         self.session.borrow().write(text.as_bytes().to_vec());
     }
 
+    /// Writes raw bytes directly into the shell PTY (used by `mer bridge`).
+    pub fn write_bytes(&self, bytes: Vec<u8>) {
+        self.session.borrow().write(bytes);
+    }
+
+    /// Current terminal grid dimensions.
+    pub fn grid_size(&self) -> GridSize {
+        self.session.borrow().size()
+    }
+
+    /// Resizes the terminal grid and PTY to `cols` x `rows`, preserving current cell pixel metrics.
+    pub fn resize_grid(&self, cols: u16, rows: u16) {
+        let current = self.session.borrow().size();
+        let next = GridSize { cols: cols.max(10), lines: rows.max(4), ..current };
+        self.session.borrow_mut().resize(next);
+    }
+
+    /// Last `max_lines` of scrollback and visible screen compressed with zstd.
+    pub fn snapshot_zstd(&self, max_lines: u16) -> std::io::Result<Vec<u8>> {
+        self.session.borrow().snapshot_zstd(max_lines)
+    }
+
+    /// Last `count` non-empty plain-text lines (without ANSI escapes).
+    pub fn preview_lines(&self, count: usize) -> Vec<String> {
+        self.session.borrow().preview_lines(count)
+    }
+
+    /// Attaches a bounded non-blocking output tap for streaming PTY output to a bridge client.
+    pub fn attach_output_tap(
+        &self,
+    ) -> (std::sync::mpsc::Receiver<Vec<u8>>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.session.borrow().attach_output_tap()
+    }
+
+    /// Detaches any active bridge output tap on this terminal session.
+    pub fn detach_output_tap(&self) {
+        self.session.borrow().detach_output_tap();
+    }
+
     /// Process id of the shell.
     pub fn pid(&self) -> u32 {
         self.session.borrow().pid()
@@ -941,7 +980,7 @@ impl Render for TerminalView {
             .size_full()
             // The grid keeps a small margin from the card's edge, so nothing is clipped by the
             // rounded corners. The canvas, and the mouse mapping, start inside it.
-            .p(px(6.0))
+            .p(px(10.0))
             .rounded_xl()
             .bg(palette.background)
             .track_focus(&self.focus)

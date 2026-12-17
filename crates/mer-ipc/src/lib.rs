@@ -3,10 +3,12 @@
 //! Wire format: one line of JSON per message, `{"v":1,"request":...}` from the client and
 //! `{"v":1,"response":...}` back. A different `v` is answered with an error.
 
+mod bridge;
 mod client;
 mod protocol;
 mod server;
 
+pub use bridge::{BridgeEvent, BridgeId};
 pub use client::Client;
 pub use protocol::{CtlCommand, IpcError, PROTOCOL_VERSION, Request, Response, SpaceInfo};
 pub use server::{Incoming, Server};

@@ -9,8 +9,10 @@ publish.workspace = true
 [dependencies]
 alacritty_terminal.workspace = true
 futures.workspace = true
+rustix.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+zstd.workspace = true
 
 [lints]
 workspace = true

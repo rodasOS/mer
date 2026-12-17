@@ -34,6 +34,9 @@ impl AgentRegistry {
             .map(|rule| AgentRule::new(&rule.name, &rule.pattern))
             .collect::<Vec<_>>();
         rules.extend([
+            AgentRule::new("antigravity", "agy"),
+            AgentRule::new("antigravity", "antigravity"),
+            AgentRule::new("antigravity", "antigravity-cli"),
             AgentRule::new("claude", "@anthropic-ai/claude-code"),
             AgentRule::new("claude", "claude"),
             AgentRule::new("codex", "@openai/codex"),
@@ -61,6 +64,19 @@ impl AgentRegistry {
                 }
             })
             .map(|rule| rule.name.as_str())
+    }
+}
+
+/// Human-readable display name for an agent identifier.
+#[must_use]
+pub fn display_name(agent: &str) -> &str {
+    match agent {
+        "antigravity" => "Antigravity",
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "gemini" => "Gemini CLI",
+        "opencode" => "OpenCode",
+        other => other,
     }
 }
 
@@ -99,6 +115,26 @@ mod tests {
         );
         assert_eq!(registry.detect(&process("gemini", &["gemini"])), Some("gemini"));
         assert_eq!(registry.detect(&process("opencode", &["opencode"])), Some("opencode"));
+        assert_eq!(registry.detect(&process("agy", &["agy"])), Some("antigravity"));
+        assert_eq!(
+            registry.detect(&process("agy", &["/home/u/.local/bin/agy", "--chat"])),
+            Some("antigravity")
+        );
+        assert_eq!(registry.detect(&process("antigravity", &["antigravity"])), Some("antigravity"));
+        assert_eq!(
+            registry.detect(&process("antigravity-cli", &["antigravity-cli"])),
+            Some("antigravity")
+        );
+    }
+
+    #[test]
+    fn display_names_map_known_agents() {
+        assert_eq!(display_name("antigravity"), "Antigravity");
+        assert_eq!(display_name("claude"), "Claude Code");
+        assert_eq!(display_name("codex"), "Codex");
+        assert_eq!(display_name("gemini"), "Gemini CLI");
+        assert_eq!(display_name("opencode"), "OpenCode");
+        assert_eq!(display_name("aider"), "aider");
     }
 
     #[test]

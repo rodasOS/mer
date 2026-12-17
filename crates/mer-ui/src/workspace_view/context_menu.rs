@@ -16,12 +16,13 @@ use crate::commands::Cmd;
 use crate::theme::accent_color;
 
 /// What was right-clicked.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) enum MenuTarget {
     Space(usize),
     Tab(usize),
     Pane(PaneId),
     Sidebar,
+    File { rel_path: String, is_dir: bool },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -31,7 +32,7 @@ pub(super) enum ColorTarget {
 }
 
 /// What picking a menu row does.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) enum MenuAction {
     RenameSpace(usize),
     SleepSpace(usize),
@@ -61,6 +62,18 @@ pub(super) enum MenuAction {
     OpenSettings,
     ToggleSidebar,
     Quit,
+    OpenFilePreview(String),
+    OpenInDefaultApp(String),
+    OpenContainingFolder(String),
+    OpenDirInTab(String),
+    CopyFilePath {
+        rel_path: String,
+        absolute: bool,
+    },
+    DeleteFilePath {
+        rel_path: String,
+        is_dir: bool,
+    },
 }
 
 pub(super) enum MenuEntry {
@@ -262,6 +275,72 @@ impl WorkspaceView {
                 MenuEntry::Separator,
                 danger("Quit mer", "Ctrl+Shift+Q", MenuAction::Quit),
             ],
+            MenuTarget::File { rel_path, is_dir } => {
+                if is_dir {
+                    vec![
+                        item("Open in new tab", "", MenuAction::OpenDirInTab(rel_path.clone())),
+                        item(
+                            "Open in file manager",
+                            "",
+                            MenuAction::OpenInDefaultApp(rel_path.clone()),
+                        ),
+                        MenuEntry::Separator,
+                        item(
+                            "Copy path",
+                            "",
+                            MenuAction::CopyFilePath { rel_path: rel_path.clone(), absolute: true },
+                        ),
+                        item(
+                            "Copy relative path",
+                            "",
+                            MenuAction::CopyFilePath {
+                                rel_path: rel_path.clone(),
+                                absolute: false,
+                            },
+                        ),
+                        MenuEntry::Separator,
+                        danger(
+                            "Delete folder…",
+                            "",
+                            MenuAction::DeleteFilePath { rel_path, is_dir: true },
+                        ),
+                    ]
+                } else {
+                    vec![
+                        item("Open preview", "", MenuAction::OpenFilePreview(rel_path.clone())),
+                        item(
+                            "Open in default app",
+                            "",
+                            MenuAction::OpenInDefaultApp(rel_path.clone()),
+                        ),
+                        item(
+                            "Open containing folder",
+                            "",
+                            MenuAction::OpenContainingFolder(rel_path.clone()),
+                        ),
+                        MenuEntry::Separator,
+                        item(
+                            "Copy path",
+                            "",
+                            MenuAction::CopyFilePath { rel_path: rel_path.clone(), absolute: true },
+                        ),
+                        item(
+                            "Copy relative path",
+                            "",
+                            MenuAction::CopyFilePath {
+                                rel_path: rel_path.clone(),
+                                absolute: false,
+                            },
+                        ),
+                        MenuEntry::Separator,
+                        danger(
+                            "Delete file…",
+                            "",
+                            MenuAction::DeleteFilePath { rel_path, is_dir: false },
+                        ),
+                    ]
+                }
+            }
         }
     }
 
@@ -351,6 +430,16 @@ impl WorkspaceView {
             MenuAction::OpenSettings => self.open_settings(cx),
             MenuAction::ToggleSidebar => self.run(Cmd::ToggleSidebar, cx),
             MenuAction::Quit => self.run(Cmd::Quit, cx),
+            MenuAction::OpenFilePreview(rel_path) => self.open_file_preview(rel_path, cx),
+            MenuAction::OpenInDefaultApp(rel_path) => self.open_in_default_app(&rel_path),
+            MenuAction::OpenContainingFolder(rel_path) => self.open_containing_folder(&rel_path),
+            MenuAction::OpenDirInTab(rel_path) => self.open_dir_in_tab(&rel_path, cx),
+            MenuAction::CopyFilePath { rel_path, absolute } => {
+                self.copy_inspector_path(&rel_path, absolute, cx);
+            }
+            MenuAction::DeleteFilePath { rel_path, is_dir } => {
+                self.request_delete_path(rel_path, is_dir, cx);
+            }
         }
     }
 
@@ -365,7 +454,7 @@ impl WorkspaceView {
         let rows = menu.entries.iter().enumerate().map(|(n, entry)| match entry {
             MenuEntry::Separator => div().h(px(1.0)).mx_2().my_1().bg(border).into_any_element(),
             MenuEntry::Item { label, hint, action, danger, enabled } => {
-                let action = *action;
+                let action = action.clone();
                 let color = if !*enabled {
                     dim
                 } else if *danger {
@@ -388,7 +477,7 @@ impl WorkspaceView {
                     .when(*enabled, |row| {
                         row.cursor_pointer().hover(move |row| row.bg(surface)).on_click(
                             cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                                this.apply_menu(action, cx);
+                                this.apply_menu(action.clone(), cx);
                             }),
                         )
                     })

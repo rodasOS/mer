@@ -49,12 +49,25 @@ impl Prompt {
             PromptKind::RenameSpace(_) | PromptKind::RenameTab(_) => "Rename",
             PromptKind::ConfirmSleep { .. } | PromptKind::ConfirmSleepTab { .. } => "Sleep",
             PromptKind::ConfirmMoveTab { .. } => "Move",
-            PromptKind::ConfirmDeleteSpace { .. } => "Delete",
+            PromptKind::ConfirmDeleteSpace { .. } | PromptKind::ConfirmDeletePath { .. } => {
+                "Delete"
+            }
+            PromptKind::ConfirmDiscardFile { .. } | PromptKind::ConfirmDiscardHunk { .. } => {
+                "Discard"
+            }
+            PromptKind::ConfirmDiscardAll { .. } => "Discard All",
         }
     }
 
     fn is_destructive(&self) -> bool {
-        matches!(self.kind, PromptKind::ConfirmDeleteSpace { .. })
+        matches!(
+            self.kind,
+            PromptKind::ConfirmDeleteSpace { .. }
+                | PromptKind::ConfirmDeletePath { .. }
+                | PromptKind::ConfirmDiscardFile { .. }
+                | PromptKind::ConfirmDiscardHunk { .. }
+                | PromptKind::ConfirmDiscardAll { .. }
+        )
     }
 }
 
@@ -132,6 +145,42 @@ impl WorkspaceView {
                 ))
                 .chain(running(busy))
                 .collect(),
+            ),
+            PromptKind::ConfirmDiscardFile { path, untracked } => (
+                format!(
+                    "{} \"{path}\"?",
+                    if *untracked { "Delete untracked file" } else { "Discard changes in" }
+                ),
+                vec![if *untracked {
+                    "This removes the untracked file from disk. This cannot be undone.".to_owned()
+                } else {
+                    "Unstaged changes in the working tree will be lost. This cannot be undone."
+                        .to_owned()
+                }],
+            ),
+            PromptKind::ConfirmDiscardHunk { path, .. } => (
+                format!("Discard hunk in \"{path}\"?"),
+                vec![
+                    "This reverts the selected hunk in the working tree. This cannot be undone."
+                        .to_owned(),
+                ],
+            ),
+            PromptKind::ConfirmDiscardAll { count } => (
+                format!("Discard all {}?", plural(*count, "change")),
+                vec![
+                    "This reverts every unstaged modification and permanently deletes all untracked files. This cannot be undone."
+                        .to_owned(),
+                ],
+            ),
+            PromptKind::ConfirmDeletePath { rel_path, is_dir } => (
+                format!("Delete {} \"{rel_path}\"?", if *is_dir { "folder" } else { "file" }),
+                vec![if *is_dir {
+                    "This permanently deletes the folder and everything inside it from disk. This cannot be undone."
+                        .to_owned()
+                } else {
+                    "This permanently deletes the file from disk. This cannot be undone."
+                        .to_owned()
+                }],
             ),
         }
     }

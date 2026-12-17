@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use gpui::{BoxShadow, Hsla, Rgba, hsla, px, rgb};
 use mer_core::Accent;
+use mer_git::TokenKind;
 use mer_term::alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 
 /// Colors of the application chrome (sidebar, tab bar, overlays).
@@ -70,6 +71,38 @@ impl Palette {
     /// A fine line for cards and overlays: softer than the theme's border.
     pub fn hairline(&self) -> Hsla {
         with_alpha(self.chrome.border, 0.7)
+    }
+
+    /// Crisp opaque border for the floating terminal and sidebar cards and top-bar pills.
+    pub fn card_border(&self) -> Hsla {
+        if self.is_dark() {
+            Hsla { l: (self.chrome.border.l + 0.04).min(0.45), a: 1.0, ..self.chrome.border }
+        } else {
+            Hsla { a: 1.0, ..self.chrome.border }
+        }
+    }
+
+    /// Deep outer window frame behind the floating terminal and sidebar cards.
+    pub fn frame(&self) -> Hsla {
+        let l = if self.is_dark() {
+            (self.chrome.sidebar.l * 0.72).max(0.02)
+        } else {
+            (self.chrome.sidebar.l - 0.04).max(0.0)
+        };
+        Hsla { l, ..self.chrome.sidebar }
+    }
+
+    /// Maps a lexical syntax token to the active theme's ANSI palette.
+    pub fn token_color(&self, kind: TokenKind) -> Hsla {
+        match kind {
+            TokenKind::Plain => self.foreground,
+            TokenKind::Keyword => self.ansi[5], // magenta / purple
+            TokenKind::Type => self.ansi[6],    // cyan
+            TokenKind::String => self.ansi[2],  // green
+            TokenKind::Number => self.ansi[3],  // yellow / orange
+            TokenKind::Comment => self.chrome.text_dim,
+            TokenKind::Macro | TokenKind::Property => self.ansi[4], // blue
+        }
     }
 
     pub fn resolve(&self, color: Color) -> Hsla {
@@ -203,4 +236,25 @@ pub fn to_rgb(color: Hsla) -> Rgb {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
     Rgb { r: channel(rgba.r), g: channel(rgba.g), b: channel(rgba.b) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_steps_out_from_sidebar_in_dark_and_light_themes() {
+        let themes = mer_config::builtin_themes();
+        let mocha = Palette::from_theme(mer_config::find_theme(&themes, "mocha"));
+        assert!(mocha.frame().l < mocha.chrome.sidebar.l);
+        assert!((0.07..=0.10).contains(&mocha.frame().l));
+        assert!((mocha.card_border().a - 1.0).abs() < f32::EPSILON);
+        assert!(mocha.card_border().l > mocha.frame().l);
+
+        let latte = Palette::from_theme(mer_config::find_theme(&themes, "latte"));
+        assert!(latte.frame().l < latte.chrome.sidebar.l);
+        assert_ne!(latte.frame(), latte.background);
+        assert!((latte.card_border().a - 1.0).abs() < f32::EPSILON);
+        assert_ne!(latte.card_border(), latte.frame());
+    }
 }

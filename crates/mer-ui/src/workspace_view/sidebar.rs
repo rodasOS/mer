@@ -5,7 +5,7 @@
 use gpui::{
     AnyElement, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, div, hsla,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _, px, svg,
 };
 use mer_core::{Space, SpaceKind, SpaceState};
 
@@ -18,6 +18,9 @@ use crate::tooltip;
 /// The longest folder shown under a terminal's name, in characters.
 const PLACE_MAX: usize = 40;
 
+const CHEVRON_RIGHT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor"><path d="M4.22 3.47a.6.6 0 0 1 .85 0l4.1 4.1a.6.6 0 0 1 0 .86l-4.1 4.1a.6.6 0 1 1-.85-.85L7.9 8 4.22 4.32a.6.6 0 0 1 0-.85Zm4.5 0a.6.6 0 0 1 .85 0l4.1 4.1a.6.6 0 0 1 0 .86l-4.1 4.1a.6.6 0 1 1-.85-.85L12.4 8 8.72 4.32a.6.6 0 0 1 0-.85Z"/></svg>"#;
+const CHEVRON_LEFT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor"><path d="M11.78 3.47a.6.6 0 0 1 0 .85L8.1 8l3.68 3.68a.6.6 0 1 1-.85.85l-4.1-4.1a.6.6 0 0 1 0-.86l4.1-4.1a.6.6 0 0 1 .85 0Zm-4.5 0a.6.6 0 0 1 0 .85L3.6 8l3.68 3.68a.6.6 0 1 1-.85.85l-4.1-4.1a.6.6 0 0 1 0-.86l4.1-4.1a.6.6 0 0 1 .85 0Z"/></svg>"#;
+
 impl WorkspaceView {
     /// The sidebar, or `None` while it is collapsed.
     #[allow(clippy::too_many_lines)] // builder chain
@@ -28,7 +31,8 @@ impl WorkspaceView {
         let palette = &self.palette;
         let chrome = &palette.chrome;
         let (text, dim) = (chrome.text, chrome.text_dim);
-        let (hover, hairline) = (palette.hover(), palette.hairline());
+        let (hover, hairline, card_border) =
+            (palette.hover(), palette.hairline(), palette.card_border());
 
         let rows = self
             .model
@@ -65,6 +69,61 @@ impl WorkspaceView {
                     .child(label)
             };
 
+        let agents = self.render_agents_section(cx).map(|section| {
+            div()
+                .border_t_1()
+                .border_color(card_border)
+                .px(self.ui_px(10.0))
+                .py(self.ui_px(10.0))
+                .child(section)
+        });
+
+        let tabs = self.render_sidebar_tabs(cx);
+        let body: AnyElement = match self.inspector.tab {
+            super::inspector::SidebarTab::Spaces => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .px(self.ui_px(10.0))
+                        .pt(self.ui_px(if tabs.is_some() { 4.0 } else { 12.0 }))
+                        .pb(self.ui_px(10.0))
+                        .child(
+                            div().flex().flex_row().items_center().pl_2().pb_1().child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(dim)
+                                    .child("WORKSPACE"),
+                            ),
+                        )
+                        .children(rows)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .child(add_button(
+                                    "new-terminal",
+                                    "+  Terminal",
+                                    Cmd::NewTerminal,
+                                    cx,
+                                ))
+                                .child(add_button("new-space", "+  Space", Cmd::NewSpace, cx)),
+                        ),
+                )
+                .children(agents)
+                .child(div().flex_1())
+                .into_any_element(),
+            super::inspector::SidebarTab::Changes => self.render_changes_panel(cx),
+            super::inspector::SidebarTab::Files => self.render_files_panel(cx),
+        };
+
         Some(
             div()
                 .relative()
@@ -73,9 +132,10 @@ impl WorkspaceView {
                 .flex_none()
                 .flex()
                 .flex_col()
-                .gap_1()
-                .px_2()
-                .py_3()
+                .overflow_hidden()
+                .rounded_xl()
+                .border_1()
+                .border_color(card_border)
                 .bg(chrome.sidebar)
                 .on_mouse_down(
                     MouseButton::Right,
@@ -83,68 +143,56 @@ impl WorkspaceView {
                         this.open_menu(MenuTarget::Sidebar, event.position, cx);
                     }),
                 )
+                .children(tabs)
+                .child(body)
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .pl_2()
+                        .border_t_1()
+                        .border_color(card_border)
+                        .px(self.ui_px(10.0))
+                        .py(self.ui_px(8.0))
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .id("open-settings")
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .h(self.ui_px(34.0))
+                                .px_2()
+                                .rounded_lg()
+                                .cursor_pointer()
                                 .text_color(dim)
-                                .child("WORKSPACE"),
-                        )
-                        // Visible, the toggle is here; hidden, it moves to the bar or strip on top.
-                        .child(self.render_sidebar_toggle(cx)),
-                )
-                .children(rows)
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .child(add_button("new-terminal", "+  Terminal", Cmd::NewTerminal, cx))
-                        .child(add_button("new-space", "+  Space", Cmd::NewSpace, cx)),
-                )
-                .children(self.render_agents_section(cx))
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .id("open-settings")
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .h(self.ui_px(34.0))
-                        .px_2()
-                        .rounded_lg()
-                        .cursor_pointer()
-                        .text_color(dim)
-                        .hover(move |row| row.bg(hover).text_color(text))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                            this.open_settings(cx);
-                        }))
-                        .child("⚙  Settings")
-                        .child(tooltip::kbd(palette, "Ctrl+,")),
+                                .hover(move |row| row.bg(hover).text_color(text))
+                                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                    this.open_settings(cx);
+                                }))
+                                .child("⚙  Settings")
+                                .child(tooltip::kbd(palette, "Ctrl+,")),
+                        ),
                 )
                 .child(self.render_sidebar_handle(cx))
                 .into_any_element(),
         )
     }
 
-    /// The button of the tab bar that hides or shows the sidebar. It is always there, so a hidden
-    /// sidebar can always be brought back.
+    /// The button in the top bar that hides or shows the sidebar. It is always there, so a
+    /// hidden sidebar can always be brought back.
     pub(super) fn render_sidebar_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
         let chrome = &self.palette.chrome;
-        let (text, dim) = (chrome.text, chrome.text_dim);
+        let text = chrome.text;
+        let icon_color = with_alpha(text, 0.72);
         let hover = self.palette.hover();
         let hidden = self.sidebar_collapsed;
         let title = if hidden { "Show sidebar" } else { "Hide sidebar" };
+        let icon = if self.sidebar_side.chevron(!hidden) == "«" {
+            CHEVRON_LEFT_SVG
+        } else {
+            CHEVRON_RIGHT_SVG
+        };
         div()
             .id("toggle-sidebar")
+            .group("toggle-sidebar")
             .flex()
             .items_center()
             .justify_center()
@@ -152,15 +200,22 @@ impl WorkspaceView {
             .flex_none()
             .rounded_lg()
             .cursor_pointer()
-            .text_color(dim)
-            .hover(move |button| button.bg(hover).text_color(text))
+            .hover(move |button| button.bg(hover))
             .tooltip(tooltip::tip(&self.palette, title, ["Ctrl+Shift+B".to_owned()]))
             .tooltip_show_delay(tooltip::SHOW_DELAY)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                 this.set_sidebar_collapsed(!this.sidebar_collapsed, cx);
             }))
             // Pointing at the window's edge folds it; pointing inward brings it back.
-            .child(self.sidebar_side.chevron(!hidden))
+            .child(
+                svg()
+                    .data(icon)
+                    .size(self.ui_px(13.0))
+                    .flex_none()
+                    .text_color(icon_color)
+                    .group_hover("toggle-sidebar", move |el| el.text_color(text)),
+            )
             .into_any_element()
     }
 
@@ -269,8 +324,8 @@ impl WorkspaceView {
             .and_then(Self::place_line)
             .map(|line| tooltip::ellipsize_middle(&line, PLACE_MAX));
         let title = space.display_name().to_owned();
-        let agent_color =
-            self.space_agent_status(index).map(|status| status_color(&self.palette, status));
+        let terminal_agent = self.space_agent(index);
+        let cutout_bg = chrome.sidebar;
         self.space_dnd(div().id(("space", index)), index, &title, cx)
             .flex()
             .flex_row()
@@ -296,7 +351,9 @@ impl WorkspaceView {
             )
             .tooltip(tooltip::tip(palette, title.clone(), Self::tab_details(tab)))
             .tooltip_show_delay(tooltip::SHOW_DELAY)
-            .child(
+            .child(if let Some((agent_name, status)) = terminal_agent {
+                self.render_agent_avatar(agent_name, status, 24.0, 15.0, 6.5, cutout_bg)
+            } else {
                 div()
                     .size(self.ui_px(24.0))
                     .flex_none()
@@ -308,8 +365,9 @@ impl WorkspaceView {
                     .text_xs()
                     .text_color(if is_active { accent } else { dim })
                     .when(sleeping, |icon| icon.opacity(0.6))
-                    .child(">_"),
-            )
+                    .child(">_")
+                    .into_any_element()
+            })
             .child(
                 div()
                     .flex_1()
@@ -327,11 +385,6 @@ impl WorkspaceView {
                     .children(place.map(|place| {
                         div().truncate().text_xs().text_color(dim).child(SharedString::from(place))
                     })),
-            )
-            .children(
-                agent_color.map(|status| {
-                    div().size(self.ui_px(8.0)).flex_none().rounded_full().bg(status)
-                }),
             )
             .children(sleeping.then(|| {
                 div()

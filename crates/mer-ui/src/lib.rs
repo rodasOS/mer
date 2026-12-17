@@ -1,7 +1,9 @@
 //! GPUI user interface. The only crate (with the binary) that depends on GPUI.
 
 mod actions;
+mod agent_icons;
 mod commands;
+mod file_icons;
 mod kwin;
 mod settings;
 mod shell;
@@ -15,8 +17,8 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use gpui::{
-    App, AppContext as _, Bounds, Entity, Global, QuitMode, TitlebarOptions, WindowBounds,
-    WindowOptions, px, size,
+    App, AppContext as _, Bounds, Entity, Global, QuitMode, TitlebarOptions,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions, px, size,
 };
 
 use crate::workspace_view::WorkspaceView;
@@ -68,7 +70,13 @@ fn window_options(ui: &mer_store::UiState, cx: &App) -> WindowOptions {
     };
     WindowOptions {
         window_bounds: Some(window_bounds),
-        titlebar: Some(TitlebarOptions { title: Some("mer".into()), ..Default::default() }),
+        titlebar: Some(TitlebarOptions {
+            title: Some("mer".into()),
+            appears_transparent: true,
+            ..Default::default()
+        }),
+        window_decorations: Some(WindowDecorations::Client),
+        window_background: WindowBackgroundAppearance::Opaque,
         app_id: Some("mer".to_owned()),
         // Small enough to be a sliver, big enough that every overlay still fits and can be closed.
         window_min_size: Some(size(px(MIN_WINDOW.0), px(MIN_WINDOW.1))),

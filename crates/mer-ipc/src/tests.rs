@@ -219,3 +219,121 @@ fn a_space_list_from_an_older_instance_still_reads() {
     };
     assert_eq!(rows[0].kind, "");
 }
+
+#[test]
+fn send_with_timeout_fails_fast_when_peer_does_not_reply() {
+    let (_dir, path) = temp_socket();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let hold = std::thread::spawn(move || {
+        let _conn = listener.accept().ok();
+        std::thread::sleep(Duration::from_millis(400));
+    });
+    let start = std::time::Instant::now();
+    let result = Client::send_with_timeout(&path, &Request::Ping, Duration::from_millis(80));
+    assert!(result.is_err());
+    assert!(start.elapsed() < Duration::from_millis(350), "elapsed {:?}", start.elapsed());
+    hold.join().unwrap();
+}
+
+fn next_bridge(rx: &mut UnboundedReceiver<BridgeEvent>) -> BridgeEvent {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if let Ok(event) = rx.try_recv() {
+            return event;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("timed out waiting for BridgeEvent");
+}
+
+#[test]
+fn v2_bridge_upgrade_streams_cbor_frames_alongside_v1_requests() {
+    use mer_bridge_proto::{
+        AgentStatusDto, ClientMsg, HostMsg, QuickAction, ResizeMode, WorkspaceDto, read_frame,
+        write_frame,
+    };
+
+    let (_dir, path) = temp_socket();
+    let (_server, _v1_rx, mut bridge_rx) = Server::bind_with_bridge(&path).unwrap();
+    assert!(Client::is_running(&path));
+
+    let mut stream = Client::connect_bridge(&path).expect("bridge connects");
+    let BridgeEvent::Connected { id: bridge_id, tx: host_tx } = next_bridge(&mut bridge_rx) else {
+        panic!("expected Connected");
+    };
+
+    let hello = ClientMsg::Hello {
+        protocol_version: 2,
+        client_name: "mer-mobile-test".into(),
+        capabilities: vec!["cbor".into(), "zstd".into()],
+    };
+    write_frame(&mut stream, &hello).unwrap();
+    assert!(matches!(
+        next_bridge(&mut bridge_rx),
+        BridgeEvent::Message { id, msg: ClientMsg::Hello { .. } } if id == bridge_id
+    ));
+
+    let host_frames = [
+        HostMsg::Welcome {
+            mer_version: "0.1.1".into(),
+            hostname: "fedora-workstation".into(),
+            window_open: false,
+        },
+        HostMsg::WorkspaceSnapshot(WorkspaceDto {
+            revision: 1,
+            active_space_id: "sp-1".into(),
+            spaces: vec![],
+        }),
+        HostMsg::PaneSnapshot {
+            pane_id: "pane-1".into(),
+            cols: 80,
+            rows: 24,
+            ansi_zstd: vec![1, 2, 3],
+        },
+        HostMsg::PaneOutput { pane_id: "pane-1".into(), seq: 1, bytes: b"hi".to_vec() },
+        HostMsg::AgentStateChanged {
+            pane_id: "pane-1".into(),
+            space_name: "mer".into(),
+            tab_title: "claude".into(),
+            agent: "claude".into(),
+            status: AgentStatusDto::Waiting,
+            preview: Some("Allow command?".into()),
+            timestamp_ms: 1234,
+        },
+        HostMsg::ActionAck { action_id: "act-1".into(), applied: true, reason: None },
+    ];
+    for frame in &host_frames {
+        host_tx.send(frame.clone()).unwrap();
+        assert_eq!(&read_frame::<_, HostMsg>(&mut stream).unwrap(), frame);
+    }
+
+    let client_frames = [
+        ClientMsg::AttachPane {
+            pane_id: "pane-1".into(),
+            scrollback_lines: 200,
+            resize_mode: ResizeMode::Mirror,
+        },
+        ClientMsg::AgentQuickAction {
+            action_id: "act-1".into(),
+            pane_id: "pane-1".into(),
+            action: QuickAction::Approve,
+        },
+    ];
+    for frame in &client_frames {
+        write_frame(&mut stream, frame).unwrap();
+        let BridgeEvent::Message { msg, .. } = next_bridge(&mut bridge_rx) else {
+            panic!("expected Message");
+        };
+        assert_eq!(&msg, frame);
+    }
+
+    // Concurrent v1 Ping still succeeds while v2 stream is open.
+    assert!(Client::is_running(&path));
+
+    drop(stream);
+    assert!(matches!(
+        next_bridge(&mut bridge_rx),
+        BridgeEvent::Disconnected { id } if id == bridge_id
+    ));
+}

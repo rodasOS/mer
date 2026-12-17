@@ -1,18 +1,30 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
-use alacritty_terminal::event::{Event, EventListener, WindowSize};
-use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
+use alacritty_terminal::event::{Event, EventListener, OnResize as _, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{Config, Term, TermMode};
-use alacritty_terminal::tty;
-use alacritty_terminal::vte::ansi::Processor;
+use alacritty_terminal::tty::{self, EventedReadWrite as _};
+use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use rustix::event::{PollFd, PollFlags, poll};
 
 use crate::scrollbar::ScrollState;
+
+/// Bounded capacity (in read chunks) for the optional mobile bridge output tap.
+const OUTPUT_TAP_CAPACITY: usize = 64;
+/// Maximum bytes read from the PTY per iteration.
+const PTY_READ_BUF_BYTES: usize = 64 * 1024;
+/// Linux `EIO` raw errno returned when the PTY slave closes on child exit.
+const LINUX_EIO: i32 = 5;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TermError {
@@ -91,10 +103,88 @@ impl SpawnOptions {
     }
 }
 
+/// Commands sent from [`Session`] to the PTY I/O thread.
+enum PtyMsg {
+    Input(Cow<'static, [u8]>),
+    Resize(WindowSize),
+    Shutdown,
+}
+
+/// Active output tap sink attached by a mobile bridge subscriber.
+struct TapSink {
+    tx: SyncSender<Vec<u8>>,
+    needs_resync: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct TapSlot {
+    active: AtomicBool,
+    sink: Mutex<Option<TapSink>>,
+}
+
+impl TapSlot {
+    /// Zero-overhead fast path when no mobile bridge is attached (single relaxed atomic load).
+    #[inline]
+    fn forward(&self, bytes: &[u8]) {
+        if !self.active.load(Ordering::Relaxed) || bytes.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.sink.lock() else { return };
+        let Some(sink) = guard.as_ref() else {
+            self.active.store(false, Ordering::Relaxed);
+            return;
+        };
+        match sink.tx.try_send(bytes.to_vec()) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                // Never stall the desktop PTY on slow Wi-Fi; mark for snapshot resync.
+                sink.needs_resync.store(true, Ordering::Release);
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                *guard = None;
+                self.active.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    fn attach(&self) -> (Receiver<Vec<u8>>, Arc<AtomicBool>) {
+        let (tx, rx) = mpsc::sync_channel(OUTPUT_TAP_CAPACITY);
+        let needs_resync = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.sink.lock() {
+            *guard = Some(TapSink { tx, needs_resync: Arc::clone(&needs_resync) });
+            self.active.store(true, Ordering::Release);
+        }
+        (rx, needs_resync)
+    }
+
+    fn detach(&self) {
+        self.active.store(false, Ordering::Release);
+        if let Ok(mut guard) = self.sink.lock() {
+            *guard = None;
+        }
+    }
+}
+
+/// Sender + wakeup socket pair so the PTY poll thread wakes immediately without polling.
+struct PtyChannel {
+    tx: Sender<PtyMsg>,
+    wake_tx: UnixStream,
+}
+
+impl PtyChannel {
+    fn send(&self, msg: PtyMsg) {
+        if self.tx.send(msg).is_ok() {
+            let mut wake = &self.wake_tx;
+            let _ = wake.write(&[1u8]);
+        }
+    }
+}
+
 /// A live shell attached to a PTY.
 pub struct Session {
     term: Arc<FairMutex<Term<EventProxy>>>,
-    sender: EventLoopSender,
+    channel: PtyChannel,
+    tap: Arc<TapSlot>,
     size: GridSize,
     pid: u32,
 }
@@ -109,8 +199,7 @@ impl Session {
 
         if let Some(ansi) = &options.restore {
             // Drawn before the IO thread exists, so it cannot interleave with shell output.
-            Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new()
-                .advance(&mut *term.lock(), ansi.as_bytes());
+            Processor::<StdSyncHandler>::new().advance(&mut *term.lock(), ansi.as_bytes());
         }
 
         let mut env = HashMap::from([
@@ -124,12 +213,28 @@ impl Session {
         let pty = tty::new(&pty_options, options.size.into(), 0)?;
         let pid = pty.child().id();
 
-        let event_loop = EventLoop::new(Arc::clone(&term), proxy, pty, false, false)?;
-        let sender = event_loop.channel();
-        // The IO thread stops on `Msg::Shutdown` (sent from `Drop`).
-        drop(event_loop.spawn());
+        let (wake_rx, wake_tx) = UnixStream::pair()?;
+        wake_rx.set_nonblocking(true)?;
+        wake_tx.set_nonblocking(true)?;
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let tap = Arc::new(TapSlot::default());
 
-        Ok((Self { term, sender, size: options.size, pid }, rx))
+        let io_term = Arc::clone(&term);
+        let io_tap = Arc::clone(&tap);
+        thread::Builder::new().name("mer-pty".to_owned()).spawn(move || {
+            run_pty_loop(pty, &io_term, &proxy, &msg_rx, wake_rx, &io_tap);
+        })?;
+
+        Ok((
+            Self {
+                term,
+                channel: PtyChannel { tx: msg_tx, wake_tx },
+                tap,
+                size: options.size,
+                pid,
+            },
+            rx,
+        ))
     }
 
     pub fn term(&self) -> &Arc<FairMutex<Term<EventProxy>>> {
@@ -151,7 +256,10 @@ impl Session {
     }
 
     pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
-        let _ = self.sender.send(Msg::Input(bytes.into()));
+        let bytes = bytes.into();
+        if !bytes.is_empty() {
+            self.channel.send(PtyMsg::Input(bytes));
+        }
     }
 
     pub fn resize(&mut self, size: GridSize) {
@@ -160,7 +268,7 @@ impl Session {
         }
         self.size = size;
         self.term.lock().resize(size);
-        let _ = self.sender.send(Msg::Resize(size.into()));
+        self.channel.send(PtyMsg::Resize(size.into()));
     }
 
     pub fn scroll(&self, delta: i32) {
@@ -198,11 +306,32 @@ impl Session {
         crate::snapshot::snapshot_ansi(&self.term.lock())
     }
 
+    /// Last `max_lines` of scrollback and screen compressed with zstd for `mer bridge`.
+    pub fn snapshot_zstd(&self, max_lines: u16) -> std::io::Result<Vec<u8>> {
+        let ansi = crate::snapshot::snapshot_ansi_tail(&self.term.lock(), max_lines);
+        crate::snapshot::compress_zstd(&ansi)
+    }
+
+    /// Last `count` non-empty plain-text lines (without ANSI) for mobile agent previews.
+    pub fn preview_lines(&self, count: usize) -> Vec<String> {
+        crate::snapshot::preview_lines(&self.term.lock(), count)
+    }
+
     /// Like [`Self::snapshot_ansi`], but detached from the session so several panes can be
     /// captured at the same time on different threads.
     pub fn snapshotter(&self) -> impl FnOnce() -> String + Send + 'static + use<> {
         let term = Arc::clone(&self.term);
         move || crate::snapshot::snapshot_ansi(&term.lock())
+    }
+
+    /// Attaches a bounded non-blocking output tap for `mer bridge` streaming.
+    pub fn attach_output_tap(&self) -> (Receiver<Vec<u8>>, Arc<AtomicBool>) {
+        self.tap.attach()
+    }
+
+    /// Detaches any active mobile bridge output tap.
+    pub fn detach_output_tap(&self) {
+        self.tap.detach();
     }
 
     pub fn mode(&self) -> TermMode {
@@ -218,7 +347,136 @@ impl std::fmt::Debug for Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.sender.send(Msg::Shutdown);
+        self.tap.detach();
+        self.channel.send(PtyMsg::Shutdown);
+    }
+}
+
+struct PendingWrite {
+    bytes: Cow<'static, [u8]>,
+    offset: usize,
+}
+
+fn drain_wakeup(wake_rx: &mut UnixStream) {
+    let mut drain = [0u8; 64];
+    while wake_rx.read(&mut drain).is_ok_and(|n| n > 0) {}
+}
+
+fn drain_messages(
+    msg_rx: &Receiver<PtyMsg>,
+    pty: &mut tty::Pty,
+    write_queue: &mut VecDeque<PendingWrite>,
+) -> bool {
+    while let Ok(msg) = msg_rx.try_recv() {
+        match msg {
+            PtyMsg::Input(bytes) => {
+                if !bytes.is_empty() {
+                    write_queue.push_back(PendingWrite { bytes, offset: 0 });
+                }
+            }
+            PtyMsg::Resize(size) => pty.on_resize(size),
+            PtyMsg::Shutdown => return false,
+        }
+    }
+    true
+}
+
+fn flush_writes(pty: &mut tty::Pty, write_queue: &mut VecDeque<PendingWrite>) -> bool {
+    while let Some(front) = write_queue.front_mut() {
+        match pty.writer().write(&front.bytes[front.offset..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                front.offset += n;
+                if front.offset >= front.bytes.len() {
+                    write_queue.pop_front();
+                }
+            }
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                break;
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn run_pty_loop(
+    mut pty: tty::Pty,
+    term: &Arc<FairMutex<Term<EventProxy>>>,
+    proxy: &EventProxy,
+    msg_rx: &Receiver<PtyMsg>,
+    mut wake_rx: UnixStream,
+    tap: &TapSlot,
+) {
+    let mut parser = Processor::<StdSyncHandler>::new();
+    let mut buf = vec![0u8; PTY_READ_BUF_BYTES];
+    let mut write_queue: VecDeque<PendingWrite> = VecDeque::new();
+
+    'io: loop {
+        let pty_flags =
+            if write_queue.is_empty() { PollFlags::IN } else { PollFlags::IN | PollFlags::OUT };
+        let (pty_revents, wake_revents) = {
+            let mut fds =
+                [PollFd::new(pty.file(), pty_flags), PollFd::new(&wake_rx, PollFlags::IN)];
+            if let Err(err) = poll(&mut fds, None) {
+                if err == rustix::io::Errno::INTR {
+                    continue;
+                }
+                break 'io;
+            }
+            (fds[0].revents(), fds[1].revents())
+        };
+
+        if wake_revents.contains(PollFlags::IN) {
+            drain_wakeup(&mut wake_rx);
+            if !drain_messages(msg_rx, &mut pty, &mut write_queue) {
+                break 'io;
+            }
+        }
+
+        if !write_queue.is_empty() && !flush_writes(&mut pty, &mut write_queue) {
+            break 'io;
+        }
+
+        if pty_revents.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
+            let mut processed = 0usize;
+            loop {
+                match pty.reader().read(&mut buf) {
+                    Ok(0) => {
+                        term.lock().exit();
+                        proxy.send_event(Event::Wakeup);
+                        break 'io;
+                    }
+                    Ok(got) => {
+                        let chunk = &buf[..got];
+                        tap.forward(chunk);
+                        {
+                            let mut locked = term.lock();
+                            parser.advance(&mut *locked, chunk);
+                        }
+                        processed += got;
+                        if processed >= PTY_READ_BUF_BYTES {
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                    Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                    Err(err) if err.raw_os_error() == Some(LINUX_EIO) => {
+                        term.lock().exit();
+                        proxy.send_event(Event::Wakeup);
+                        break 'io;
+                    }
+                    Err(_) => {
+                        term.lock().exit();
+                        proxy.send_event(Event::Wakeup);
+                        break 'io;
+                    }
+                }
+            }
+            if processed > 0 {
+                proxy.send_event(Event::Wakeup);
+            }
+        }
     }
 }
 
@@ -260,6 +518,52 @@ mod tests {
         assert_eq!(session.scroll_state().offset, session.scroll_state().history);
         session.scroll_to_bottom();
         assert!(!session.scroll_state().is_scrolled());
+    }
+
+    #[test]
+    fn output_tap_receives_live_pty_bytes_and_snapshots_compress() {
+        let size = GridSize { cols: 80, lines: 24, cell_width: 8, cell_height: 16 };
+        let options = SpawnOptions {
+            shell: Some(ShellCommand {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "echo mer-bridge-ok; sleep 0.2".into()],
+            }),
+            ..SpawnOptions::new(None, size, 200)
+        };
+        let (session, _events) = Session::spawn(options).expect("sh starts");
+        let (rx, needs_resync) = session.attach_output_tap();
+        let mut seen = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if let Ok(chunk) = rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                seen.extend_from_slice(&chunk);
+                if String::from_utf8_lossy(&seen).contains("mer-bridge-ok") {
+                    break;
+                }
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&seen).contains("mer-bridge-ok"),
+            "captured: {:?}",
+            String::from_utf8_lossy(&seen)
+        );
+        assert!(!needs_resync.load(Ordering::Acquire));
+
+        let compressed = session.snapshot_zstd(50).expect("compress");
+        let restored = String::from_utf8(zstd::decode_all(compressed.as_slice()).unwrap()).unwrap();
+        assert!(restored.contains("mer-bridge-ok"), "restored: {restored:?}");
+        assert!(session.preview_lines(3).iter().any(|l| l.contains("mer-bridge-ok")));
+        session.detach_output_tap();
+    }
+
+    #[test]
+    fn full_tap_sets_resync_flag_without_blocking() {
+        let slot = TapSlot::default();
+        let (_rx, needs_resync) = slot.attach();
+        for _ in 0..(OUTPUT_TAP_CAPACITY + 5) {
+            slot.forward(b"burst");
+        }
+        assert!(needs_resync.load(Ordering::Acquire));
     }
 
     #[test]

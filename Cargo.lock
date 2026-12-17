@@ -816,6 +816,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "ciborium"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42e69ffd6f0917f5c029256a24d0161db17cea3997d185db0d35926308770f0e"
+dependencies = [
+ "ciborium-io",
+ "ciborium-ll",
+ "serde",
+]
+
+[[package]]
+name = "ciborium-io"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05afea1e0a06c9be33d539b876f1ce3692f4afea2cb41f740e7743225ed1c757"
+
+[[package]]
+name = "ciborium-ll"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57663b653d948a338bfb3eeba9bb2fd5fcfaecb9e199e87e1eda4d9e8b240fd9"
+dependencies = [
+ "ciborium-io",
+ "half",
+]
+
+[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2996,6 +3023,7 @@ dependencies = [
  "anyhow",
  "clap",
  "mer-agents",
+ "mer-bridge-proto",
  "mer-config",
  "mer-core",
  "mer-ipc",
@@ -3012,11 +3040,23 @@ dependencies = [
 name = "mer-agents"
 version = "0.1.1"
 dependencies = [
+ "base64",
+ "mer-bridge-proto",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "toml_edit 0.25.20+spec-1.1.0",
+]
+
+[[package]]
+name = "mer-bridge-proto"
+version = "0.1.1"
+dependencies = [
+ "ciborium",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3044,11 +3084,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mer-git"
+version = "0.1.1"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "mer-ipc"
 version = "0.1.1"
 dependencies = [
  "futures",
  "mer-agents",
+ "mer-bridge-proto",
  "serde",
  "serde_json",
  "tempfile",
@@ -3076,8 +3124,10 @@ version = "0.1.1"
 dependencies = [
  "alacritty_terminal",
  "futures",
+ "rustix",
  "thiserror 2.0.21",
  "tracing",
+ "zstd",
 ]
 
 [[package]]
@@ -3088,12 +3138,16 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "mer-agents",
+ "mer-bridge-proto",
  "mer-config",
  "mer-core",
+ "mer-git",
  "mer-ipc",
  "mer-store",
  "mer-term",
+ "notify",
  "notify-rust",
+ "qrcodegen",
  "serde_json",
  "tempfile",
  "tracing",
@@ -3961,9 +4015,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "piper"
@@ -4135,6 +4189,12 @@ checksum = "7f6d64c71eb498fe9eae14ce4ec935c555749aef511cca85b5568910d6e48001"
 dependencies = [
  "bytemuck",
 ]
+
+[[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
 
 [[package]]
 name = "quick-error"
@@ -4677,9 +4737,9 @@ dependencies = [
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -4697,18 +4757,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4728,9 +4788,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "foldhash",
  "indexmap",

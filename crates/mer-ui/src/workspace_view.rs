@@ -1,12 +1,16 @@
 //! The main window content: sidebar of spaces, tab strip, split panes and the prompt overlay.
 
 mod agents;
+mod bridge;
 mod context;
 mod context_menu;
 mod dialog;
+mod diff_view;
 mod drag;
+mod inspector;
 mod settings_panel;
 mod sidebar;
+mod window_frame;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -15,10 +19,12 @@ use std::time::{Duration, Instant};
 use futures::StreamExt as _;
 use gpui::{
     AnyElement, App, AppContext as _, BorrowAppContext as _, ClickEvent, Context, Entity,
-    FocusHandle, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    WindowBounds, div, hsla, prelude::FluentBuilder as _, px, relative,
+    FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement, Render, ResizeEdge, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Window, WindowBounds, div, hsla, prelude::FluentBuilder as _, px,
+    relative,
 };
+use mer_agents::AgentStatus;
 use mer_core::{
     Accent, Axis, CloseOutcome, Direction, Layout, PaneContext, PaneId, Program, SpaceId,
     SpaceState, Workspace,
@@ -90,6 +96,25 @@ enum PromptKind {
         name: String,
         terminals: usize,
         busy: Vec<String>,
+    },
+    /// Discarding reverts unstaged worktree changes or deletes an untracked file.
+    ConfirmDiscardFile {
+        path: String,
+        untracked: bool,
+    },
+    /// Discarding reverts one hunk in the working tree.
+    ConfirmDiscardHunk {
+        path: String,
+        patch: String,
+    },
+    /// Discarding reverts all unstaged changes and deletes all untracked files.
+    ConfirmDiscardAll {
+        count: usize,
+    },
+    /// Permanently removes a file or folder from disk via the Files explorer context menu.
+    ConfirmDeletePath {
+        rel_path: String,
+        is_dir: bool,
     },
 }
 
@@ -164,6 +189,8 @@ enum Focus {
     Prompt,
     Menu,
     Picker,
+    Diff,
+    FilesFilter,
 }
 
 pub struct WorkspaceView {
@@ -213,12 +240,20 @@ pub struct WorkspaceView {
     command_started: HashMap<PaneId, Instant>,
     /// Agents seen in live panes.
     agents: HashMap<PaneId, AgentInfo>,
+    /// Connected `mer bridge --stdio` mobile clients.
+    bridge: bridge::BridgeHub,
     /// Socket path handed to every pane (`MER_SOCKET`) when the IPC server is up.
     socket: Option<String>,
     _ipc: Option<mer_ipc::Server>,
     _tasks: Vec<gpui::Task<()>>,
     /// `mer -e <cmd>`: run this in the first terminal created.
     first_command: Option<Vec<String>>,
+    /// Last focused pane whose git branch was refreshed on focus change.
+    last_branch_pane: Option<PaneId>,
+    /// Current outer CSD resize edge under the cursor, cached to avoid redundant repaints.
+    csd_resize_edge: Option<ResizeEdge>,
+    /// Git Changes / Files inspector and open Diff view.
+    inspector: inspector::InspectorState,
     _quit: Subscription,
 }
 
@@ -266,8 +301,8 @@ impl WorkspaceView {
 
         // A throwaway `mer -e` instance does not take over the socket.
         let ipc = if options.command.is_none() {
-            mer_ipc::socket_path().and_then(|path| match mer_ipc::Server::bind(&path) {
-                Ok((server, events)) => Some((server, events, path)),
+            mer_ipc::socket_path().and_then(|path| match mer_ipc::Server::bind_with_bridge(&path) {
+                Ok((server, events, bridge_events)) => Some((server, events, bridge_events, path)),
                 Err(error) => {
                     tracing::warn!(%error, "agent hooks and `mer ctl` are unavailable");
                     None
@@ -276,11 +311,14 @@ impl WorkspaceView {
         } else {
             None
         };
-        let (ipc_server, ipc_events, socket) = match ipc {
-            Some((server, events, path)) => {
-                (Some(server), Some(events), Some(path.to_string_lossy().into_owned()))
-            }
-            None => (None, None, None),
+        let (ipc_server, ipc_events, bridge_events, socket) = match ipc {
+            Some((server, events, bridge_events, path)) => (
+                Some(server),
+                Some(events),
+                Some(bridge_events),
+                Some(path.to_string_lossy().into_owned()),
+            ),
+            None => (None, None, None, None),
         };
 
         let tracked_space = model.active_space().id;
@@ -335,6 +373,16 @@ impl WorkspaceView {
             }));
         }
 
+        if let Some(mut bridge_events) = bridge_events {
+            tasks.push(cx.spawn(async move |this, cx| {
+                while let Some(event) = bridge_events.next().await {
+                    if this.update(cx, |this, cx| this.handle_bridge_event(event, cx)).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+
         let mut this = Self {
             model,
             live: HashMap::new(),
@@ -369,10 +417,14 @@ impl WorkspaceView {
             last_sound: None,
             command_started: HashMap::new(),
             agents: HashMap::new(),
+            bridge: bridge::BridgeHub::default(),
             socket,
             _ipc: ipc_server,
             _tasks: tasks,
             first_command: options.command,
+            last_branch_pane: None,
+            csd_resize_edge: None,
+            inspector: inspector::InspectorState::new(cx),
             _quit: cx.on_app_quit(|this, cx| {
                 this.save_on_quit(cx);
                 async {}
@@ -383,6 +435,7 @@ impl WorkspaceView {
         }
         this.sync(cx);
         this.focus_active(cx);
+        this.refresh_inspector(true, cx);
 
         this
     }
@@ -401,9 +454,15 @@ impl WorkspaceView {
                     this.persist_ui();
                 }
             }),
-            cx.observe_window_activation(window, |this, window, _cx| {
-                this.window_active = window.is_window_active();
+            cx.observe_window_activation(window, |this, window, cx| {
+                let was_active = this.window_active;
+                let now_active = window.is_window_active();
+                this.window_active = now_active;
+                if !was_active && now_active {
+                    this.refresh_branch(this.model.focused_pane(), cx);
+                }
             }),
+            cx.observe_button_layout_changed(window, |_, _, cx| cx.notify()),
         ];
         self.focus_active(cx);
     }
@@ -680,10 +739,17 @@ impl WorkspaceView {
         self.after_model_change(cx);
     }
 
-    /// Zooms the text of every terminal. Not saved: it lasts for the session.
-    #[allow(clippy::unused_self)] // a method so callers read like the other commands
-    fn zoom(&mut self, change: Zoom, cx: &mut Context<Self>) {
+    /// Zooms the text of every terminal, diff/file preview, and inline image preview.
+    /// Not saved: it lasts for the session.
+    pub(super) fn zoom(&mut self, change: Zoom, cx: &mut Context<Self>) {
         cx.update_global::<AppSettings, _>(|settings, _| settings.apply_zoom(change));
+        if let Some(image) = self.inspector.diff.as_mut().and_then(|d| d.image.as_mut()) {
+            image.zoom = match change {
+                Zoom::In => (image.zoom * 1.25).min(5.0),
+                Zoom::Out => (image.zoom / 1.25).max(0.25),
+                Zoom::Reset => 1.0,
+            };
+        }
         cx.notify();
     }
 
@@ -809,6 +875,10 @@ impl WorkspaceView {
     fn focus_active(&mut self, cx: &mut Context<Self>) {
         let focused = self.model.focused_pane();
         self.acknowledge(focused);
+        if self.last_branch_pane != Some(focused) {
+            self.last_branch_pane = Some(focused);
+            self.refresh_branch(focused, cx);
+        }
         self.want_focus = Some(Focus::Terminal);
         cx.notify();
     }
@@ -1012,6 +1082,18 @@ impl WorkspaceView {
                 self.set_sidebar_collapsed(!self.sidebar_collapsed, cx);
                 return;
             }
+            Cmd::ToggleChanges => {
+                self.toggle_inspector_tab(inspector::SidebarTab::Changes, cx);
+                return;
+            }
+            Cmd::ToggleFiles => {
+                self.toggle_inspector_tab(inspector::SidebarTab::Files, cx);
+                return;
+            }
+            Cmd::ToggleDiffExpand => {
+                self.toggle_diff_expand(cx);
+                return;
+            }
             Cmd::OpenSettings => {
                 self.open_settings(cx);
                 return;
@@ -1116,6 +1198,18 @@ impl WorkspaceView {
             PromptKind::ConfirmDeleteSpace { index, .. } => {
                 self.focus_active(cx);
                 self.delete_space(index, cx);
+            }
+            PromptKind::ConfirmDiscardFile { path, untracked } => {
+                self.discard_file_confirmed(path, untracked, cx);
+            }
+            PromptKind::ConfirmDiscardHunk { patch, .. } => {
+                self.discard_hunk_confirmed(patch, cx);
+            }
+            PromptKind::ConfirmDiscardAll { .. } => {
+                self.discard_all_confirmed(cx);
+            }
+            PromptKind::ConfirmDeletePath { rel_path, is_dir } => {
+                self.delete_path_confirmed(rel_path, is_dir, cx);
             }
         }
     }
@@ -1242,15 +1336,14 @@ impl WorkspaceView {
     }
 
     #[allow(clippy::too_many_lines)] // builder chain
-    /// The bar under the window's title: a space's tabs. `None` for a terminal on its own while the
-    /// sidebar is visible: it has no tabs, its name and folder are in the sidebar row, and the
-    /// terminal gets the room. With the sidebar hidden a slim strip stays, holding the button that
-    /// brings it back, so there is always a way to show it.
-    fn render_tab_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The unified top bar inside the outer frame: window controls, tabs (or standalone terminal
+    /// heading), drag space, elevated git/node context chips, and sidebar toggle.
+    fn render_top_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = &self.palette;
         let chrome = &palette.chrome;
         let (text, dim) = (chrome.text, chrome.text_dim);
-        let (base, hover, hairline) = (palette.background, palette.hover(), palette.hairline());
+        let (base, frame, hover, card_border) =
+            (palette.background, palette.frame(), palette.hover(), palette.card_border());
         let clear = hsla(0.0, 0.0, 0.0, 0.0);
         let space = self.model.active_space();
         let active = space.active_tab_index();
@@ -1259,16 +1352,16 @@ impl WorkspaceView {
         let movable = space.tabs().len() > 1;
         // A terminal on its own has no tabs.
         let terminal = space.is_terminal();
-        let hidden = self.sidebar_collapsed;
-        if terminal && !hidden {
-            return None;
-        }
 
-        // With the sidebar visible its own header holds the toggle; hidden, this bar does, at the
-        // end that is on the sidebar's side of the window.
-        let toggle = hidden.then(|| self.render_sidebar_toggle(cx));
-        let (leading, trailing) =
-            if self.sidebar_side.sidebar_first() { (toggle, None) } else { (None, toggle) };
+        let (left_controls, right_controls) =
+            window_frame::render_window_controls(self, window, cx);
+        let divider = || div().w(px(1.0)).h(self.ui_px(14.0)).flex_none().bg(card_border);
+        let sidebar_first = self.sidebar_side.sidebar_first();
+        let toggle = self.render_sidebar_toggle(cx);
+        let (leading_toggle, trailing_toggle) =
+            if sidebar_first { (Some(toggle), None) } else { (None, Some(toggle)) };
+        let context_chips = self.render_top_context_chips(self.model.focused_pane(), cx);
+        let changes_chip = self.render_top_changes_chip(cx);
 
         // A new tab only makes sense in a space; a terminal on its own is made from the sidebar.
         let new_tab = (!terminal).then(|| {
@@ -1277,33 +1370,42 @@ impl WorkspaceView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(self.ui_px(28.0))
+                .size(self.ui_px(26.0))
                 .flex_none()
                 .rounded_lg()
                 .cursor_pointer()
                 .text_color(dim)
                 .hover(move |button| button.bg(hover).text_color(text))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                     this.run(Cmd::NewTab, cx);
                 }))
                 .child("+")
         });
 
-        let tabs =
-            space.tabs().iter().enumerate().filter(|_| !terminal).map(|(index, tab)| {
+        let tabs = space
+            .tabs()
+            .iter()
+            .enumerate()
+            .filter(|_| !terminal)
+            .map(|(index, tab)| {
                 let is_active = index == active;
                 let sleeping = tab.sleeping;
                 let color = tab.color.map(accent_color);
-                // A tab without its own color borrows the space's for its marker.
+                // A tab without its own color borrows the space's for its dot.
                 let marker = color.or(if is_active { space_color } else { None });
-                let agent_color =
-                    self.tab_agent_status(tab).map(|status| status_color(&self.palette, status));
+                let tab_agent = self.tab_agent(tab);
+                let waiting_color = status_color(palette, AgentStatus::Waiting);
+                let urgent = !is_active
+                    && tab_agent.is_some_and(|(_, status)| status == AgentStatus::Waiting);
+                let cutout_bg = if is_active { base } else { frame };
                 let title = if sleeping {
                     format!("zz {}", tab.display_title())
                 } else {
                     tab.display_title().to_owned()
                 };
                 let place = tab.display_place();
+                let leading_dot = marker.or(if is_active { Some(chrome.accent) } else { None });
                 self.tab_dnd(div().id(("tab", index)), index, &title, movable, cx)
                     .group("tab")
                     .relative()
@@ -1311,23 +1413,34 @@ impl WorkspaceView {
                     .flex_row()
                     .items_center()
                     .gap(self.ui_px(8.0))
-                    .h(self.ui_px(30.0))
-                    .pl_3()
-                    .pr_1()
+                    .h(self.ui_px(28.0))
+                    .pl(self.ui_px(10.0))
+                    .pr(self.ui_px(6.0))
                     // The name takes the room it needs; tabs only shrink when they do not all fit.
-                    .min_w(self.ui_px(96.0))
+                    .min_w(self.ui_px(92.0))
                     .max_w(self.ui_px(360.0))
                     .rounded_lg()
                     .border_1()
-                    .border_color(if is_active { hairline } else { clear })
+                    .border_color(if is_active {
+                        card_border
+                    } else if urgent {
+                        with_alpha(waiting_color, 0.35)
+                    } else {
+                        clear
+                    })
                     .cursor_pointer()
                     .text_color(if is_active { text } else { dim })
-                    .when(is_active, |tab| tab.bg(base))
+                    .when(is_active, |tab| tab.bg(base).font_weight(FontWeight::MEDIUM))
+                    .when(urgent, |tab| tab.bg(with_alpha(waiting_color, 0.10)))
                     .when_some(color, move |tab, color| {
                         tab.bg(with_alpha(color, if is_active { 0.22 } else { 0.10 }))
                     })
                     .when(sleeping, |tab| tab.opacity(0.6))
-                    .hover(move |tab| tab.bg(color.map_or(hover, |color| with_alpha(color, 0.30))))
+                    .hover(move |tab| {
+                        tab.bg(color.map_or(hover, |color| with_alpha(color, 0.30)))
+                            .text_color(text)
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                         this.select_tab(index, cx);
                     }))
@@ -1340,9 +1453,18 @@ impl WorkspaceView {
                     )
                     .tooltip(tooltip::tip(palette, title.clone(), Self::tab_details(tab)))
                     .tooltip_show_delay(tooltip::SHOW_DELAY)
-                    .children(agent_color.map(|color| {
-                        div().size(self.ui_px(7.0)).flex_none().rounded_full().bg(color)
-                    }))
+                    .children(if let Some((name, status)) = tab_agent {
+                        Some(self.render_agent_avatar(name, status, 18.0, 12.0, 5.5, cutout_bg))
+                    } else {
+                        leading_dot.map(|dot_color| {
+                            div()
+                                .size(self.ui_px(7.0))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(dot_color)
+                                .into_any_element()
+                        })
+                    })
                     .child(
                         div()
                             // Takes the spare room so the × stays pinned to the right edge.
@@ -1377,29 +1499,21 @@ impl WorkspaceView {
                                 close.invisible().group_hover("tab", Styled::visible)
                             })
                             .hover(move |close| close.bg(hover).text_color(text))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                                 cx.stop_propagation();
                                 this.close_tab_at(index, cx);
                             }))
                             .child("×"),
                     )
-                    // A straight marker under the name: the underline of a rounded tab would curve.
-                    .children(marker.map(|marker| {
-                        div()
-                            .absolute()
-                            .bottom_0()
-                            .left(self.ui_px(10.0))
-                            .right(self.ui_px(10.0))
-                            .h(px(2.0))
-                            .rounded_full()
-                            .bg(if is_active { marker } else { with_alpha(marker, 0.5) })
-                    }))
-            });
+            })
+            .collect::<Vec<_>>();
 
-        // What the bar says for a terminal on its own: what runs, and the folder beside it.
+        // What the bar says for a terminal on its own: what runs (with agent icon), and its folder.
         let heading = terminal.then(|| {
             let tab = space.active_tab();
             let place = tab.pane(tab.focused()).and_then(Self::place_line);
+            let terminal_agent = self.tab_agent(tab);
             div()
                 .min_w_0()
                 .flex()
@@ -1407,10 +1521,27 @@ impl WorkspaceView {
                 .items_center()
                 .gap(self.ui_px(8.0))
                 .px_2()
+                .child(if let Some((name, status)) = terminal_agent {
+                    self.render_agent_avatar(name, status, 18.0, 12.0, 5.5, frame)
+                } else {
+                    div()
+                        .size(self.ui_px(18.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .bg(hover)
+                        .text_xs()
+                        .text_color(chrome.accent)
+                        .child(">_")
+                        .into_any_element()
+                })
                 .child(
                     div()
                         .min_w_0()
                         .truncate()
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(text)
                         .child(SharedString::from(space.display_name().to_owned())),
                 )
@@ -1424,31 +1555,53 @@ impl WorkspaceView {
                 }))
         });
 
-        Some(
-            div()
-                .w_full()
-                .h(self.ui_px(if terminal { 28.0 } else { 44.0 }))
-                .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .px_2()
-                .bg(chrome.sidebar)
-                .children(leading)
-                .children(heading)
-                .children(tabs)
-                .children(new_tab)
-                // Free space to the right: dropping a tab here sends it to the end.
-                .child(div().flex_1().h_full().on_drop::<drag::DraggedTab>(cx.listener(
+        div()
+            .id("top-bar")
+            .w_full()
+            .h(self.ui_px(42.0))
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(self.ui_px(6.0))
+            .px(self.ui_px(10.0))
+            .bg(frame)
+            .border_b_1()
+            .border_color(card_border)
+            .on_mouse_down(MouseButton::Left, |event, window, _| {
+                if event.click_count == 2 {
+                    window.zoom_window();
+                } else {
+                    window.start_window_move();
+                }
+            })
+            .on_mouse_down(MouseButton::Right, |event, window, _| {
+                window.show_window_menu(event.position);
+            })
+            .when(!left_controls.is_empty(), |bar| bar.children(left_controls).child(divider()))
+            .children(leading_toggle)
+            .children(heading)
+            .children(tabs)
+            .children(new_tab)
+            // Free drag space between tabs and context chips; dropping a tab here sends it to the end.
+            .child(
+                div()
+                    .id("window-drag-space")
+                    .flex_1()
+                    .min_w(self.ui_px(24.0))
+                    .h_full()
+                    .on_drop::<drag::DraggedTab>(cx.listener(
                     |this, dragged: &drag::DraggedTab, _, cx| {
                         let last = this.model.active_space().tabs().len().saturating_sub(1);
                         this.move_tab(dragged.index, last, cx);
                     },
-                )))
-                .children(trailing)
-                .into_any_element(),
-        )
+                )),
+            )
+            .children(context_chips)
+            .children(changes_chip)
+            .children(trailing_toggle)
+            .when(!right_controls.is_empty(), |bar| bar.child(divider()).children(right_controls))
+            .into_any_element()
     }
 
     fn render_layout(
@@ -1494,9 +1647,8 @@ impl WorkspaceView {
         let border = if highlight {
             with_alpha(self.palette.chrome.accent, 0.7)
         } else {
-            self.palette.hairline()
+            self.palette.card_border()
         };
-        let strip = self.render_context_strip(id, cx);
         div()
             .size_full()
             .overflow_hidden()
@@ -1513,7 +1665,6 @@ impl WorkspaceView {
                 }),
             )
             .child(div().flex_1().min_h_0().child(live.view.clone()))
-            .children(strip)
             .into_any_element()
     }
 }
@@ -1544,7 +1695,9 @@ impl Render for WorkspaceView {
         self.sidebar_side = cx.global::<AppSettings>().config.appearance.sidebar_side;
         // `rem`-based sizes (text_xs, p_2, rounded_lg...) follow the scale on their own.
         window.set_rem_size(px(16.0 * self.ui_scale));
-        self.window_width = f32::from(window.viewport_size().width);
+        let (inset_left, inset_right) = window_frame::inset_x(window.window_decorations());
+        self.window_width =
+            (f32::from(window.viewport_size().width) - inset_left - inset_right).max(0.0);
         let title = {
             // The same name the tab has, so the two never disagree.
             format!("{} — mer", self.model.active_tab().display_title())
@@ -1564,6 +1717,8 @@ impl Render for WorkspaceView {
                 Focus::Prompt => Some(self.prompt_focus.clone()),
                 Focus::Menu => Some(self.menu_focus.clone()),
                 Focus::Picker => Some(self.picker_focus.clone()),
+                Focus::Diff => Some(self.inspector.diff_focus.clone()),
+                Focus::FilesFilter => Some(self.inspector.files_filter_focus.clone()),
             };
             if let Some(handle) = handle {
                 window.defer(cx, move |window, cx| window.focus(&handle, cx));
@@ -1573,32 +1728,34 @@ impl Render for WorkspaceView {
         let tab = self.model.active_tab();
         let multiple = tab.pane_count() > 1;
         let content = self.render_layout(tab.layout(), tab.focused(), multiple, cx);
+        let diff_card = self.render_diff_card(cx);
         let sidebar = self.render_sidebar(cx);
-        let tab_bar = self.render_tab_bar(cx);
+        let top_bar = self.render_top_bar(window, cx);
         let prompt = self.render_prompt(cx);
         let settings_overlay = self.render_settings(cx);
         let menu = self.render_menu(cx);
         let picker = self.render_picker(cx);
         let chrome = &self.palette.chrome;
 
-        let main = div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .children(tab_bar)
-            .child(
+        let main = if let Some(diff_el) = diff_card {
+            if self.diff_is_expanded() {
+                div().flex_1().min_w_0().h_full().child(diff_el).into_any_element()
+            } else {
                 div()
                     .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .px(self.ui_px(6.0))
-                    .pb(self.ui_px(6.0))
-                    .child(content),
-            )
-            .into_any_element();
-        // The sidebar goes on the side the config says; both share the window's background.
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_row()
+                    .gap(self.ui_px(6.0))
+                    .child(div().flex_1().min_w_0().h_full().child(content))
+                    .child(div().flex_1().min_w_0().h_full().child(diff_el))
+                    .into_any_element()
+            }
+        } else {
+            div().flex_1().min_w_0().h_full().child(content).into_any_element()
+        };
+        // The sidebar goes on the side the config says; both float over the outer frame.
         let (first, second) = if self.sidebar_side.sidebar_first() {
             (sidebar, Some(main))
         } else {
@@ -1610,16 +1767,21 @@ impl Render for WorkspaceView {
             .size_full()
             .relative()
             .flex()
-            .flex_row()
-            .bg(chrome.sidebar)
+            .flex_col()
+            .bg(self.palette.frame())
             .font_family(UI_FONT)
             .text_size(self.ui_px(13.0))
             .text_color(chrome.text)
             // The sidebar handle is dragged with the mouse anywhere over the window.
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
                 if this.resizing_sidebar.is_some() {
-                    let width = f32::from(window.viewport_size().width);
-                    this.drag_sidebar(f32::from(event.position.x), width, cx);
+                    let (inset_left, inset_right) =
+                        window_frame::inset_x(window.window_decorations());
+                    let width =
+                        (f32::from(window.viewport_size().width) - inset_left - inset_right)
+                            .max(0.0);
+                    let x = f32::from(event.position.x) - inset_left;
+                    this.drag_sidebar(x, width, cx);
                 }
             }))
             .on_mouse_up(
@@ -1631,7 +1793,7 @@ impl Render for WorkspaceView {
                 cx.listener(|this, _: &gpui::MouseUpEvent, _window, cx| this.end_sidebar_drag(cx)),
             );
 
-        bind_actions!(root, cx, {
+        let bound_root = bind_actions!(root, cx, {
             NewTab => Cmd::NewTab,
             CloseTab => Cmd::CloseTab,
             ClosePane => Cmd::ClosePane,
@@ -1657,6 +1819,9 @@ impl Render for WorkspaceView {
             ResizeUp => Cmd::ResizeUp,
             ResizeDown => Cmd::ResizeDown,
             ToggleSidebar => Cmd::ToggleSidebar,
+            ToggleChanges => Cmd::ToggleChanges,
+            ToggleFiles => Cmd::ToggleFiles,
+            ToggleDiffExpand => Cmd::ToggleDiffExpand,
             ZoomIn => Cmd::ZoomIn,
             ZoomOut => Cmd::ZoomOut,
             ZoomReset => Cmd::ZoomReset,
@@ -1675,11 +1840,30 @@ impl Render for WorkspaceView {
             SleepSpace => Cmd::SleepSpace,
             SleepOthers => Cmd::SleepOthers,
         })
-        .children(first)
-        .children(second)
+        .child(top_bar)
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_row()
+                .gap(self.ui_px(10.0))
+                .p(self.ui_px(10.0))
+                .children(first)
+                .children(second),
+        )
         .children(settings_overlay)
         .children(prompt)
         .children(menu)
-        .children(picker)
+        .children(picker);
+
+        window_frame::wrap_window_frame(
+            bound_root.into_any_element(),
+            self.palette.card_border(),
+            self.palette.is_dark(),
+            window,
+            cx,
+        )
     }
 }

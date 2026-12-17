@@ -13,6 +13,7 @@ use gpui::{
 use mer_agents::NodeManager;
 use mer_config::{Config, SidebarSide};
 
+mod mobile;
 mod performance;
 
 use super::WorkspaceView;
@@ -27,16 +28,18 @@ pub(super) enum Section {
     Terminal,
     Spaces,
     Agents,
+    Mobile,
     Performance,
     Shortcuts,
 }
 
 impl Section {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Appearance,
         Self::Terminal,
         Self::Spaces,
         Self::Agents,
+        Self::Mobile,
         Self::Performance,
         Self::Shortcuts,
     ];
@@ -51,6 +54,7 @@ impl Section {
             Self::Terminal => "Terminal",
             Self::Spaces => "Spaces",
             Self::Agents => "Agents",
+            Self::Mobile => "Mobile",
             Self::Performance => "Performance",
             Self::Shortcuts => "Shortcuts",
         }
@@ -60,6 +64,7 @@ impl Section {
 /// Which agent's settings a hook installation would change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HookTarget {
+    Antigravity,
     Claude,
     Codex,
     Shell,
@@ -81,6 +86,8 @@ pub(super) struct SettingsState {
     section: Section,
     plan: Option<HookPlan>,
     message: Option<String>,
+    /// Cached secret-free LAN QR pairing info; populated lazily when Mobile opens.
+    mobile: Option<mobile::MobilePairingState>,
     /// Whether the KDE window rule that remembers the position is installed. Read when the
     /// panel opens, not on every frame.
     pub remember_position: bool,
@@ -660,6 +667,12 @@ impl WorkspaceView {
             ),
             setting_row(
                 ui,
+                "Antigravity hooks",
+                "Lets mer know when Antigravity is working, waiting or done",
+                hook_button("hooks-antigravity", HookTarget::Antigravity, cx).into_any_element(),
+            ),
+            setting_row(
+                ui,
                 "Codex notifications",
                 "Lets mer know when Codex finishes a turn",
                 hook_button("hooks-codex", HookTarget::Codex, cx).into_any_element(),
@@ -751,6 +764,9 @@ impl WorkspaceView {
         let result = home_dir()
             .ok_or_else(|| "cannot find your home directory".to_owned())
             .and_then(|home| match target {
+                HookTarget::Antigravity => {
+                    plan_antigravity(&home, &mer_agents::shell_quote(&mer_exe()))
+                }
                 HookTarget::Claude => plan_claude(&home, &mer_agents::shell_quote(&mer_exe())),
                 HookTarget::Codex => plan_codex(&home, &mer_exe()),
                 HookTarget::Shell => Ok(plan_shell(&home)),
@@ -784,6 +800,9 @@ impl WorkspaceView {
         self.settings.section = section;
         self.settings.plan = None;
         self.settings.message = None;
+        if section == Section::Mobile && self.settings.mobile.is_none() {
+            self.settings.mobile = Some(mobile::MobilePairingState::refresh());
+        }
         true
     }
 
@@ -830,6 +849,9 @@ impl WorkspaceView {
                         this.settings.section = item;
                         this.settings.plan = None;
                         this.settings.message = None;
+                        if item == Section::Mobile && this.settings.mobile.is_none() {
+                            this.settings.mobile = Some(mobile::MobilePairingState::refresh());
+                        }
                         cx.notify();
                     }))
                     // The side nav marks the section with a bar; the strip with its background.
@@ -886,6 +908,7 @@ impl WorkspaceView {
             Section::Terminal => self.render_terminal(ui, &config, cx),
             Section::Spaces => self.render_spaces(ui, &config, cx),
             Section::Agents => self.render_agents(ui, &config, cx),
+            Section::Mobile => self.render_mobile(ui, cx),
             Section::Performance => self.render_performance(ui, &config, cx),
             Section::Shortcuts => self.render_shortcuts(ui, &config),
         };
@@ -1017,6 +1040,28 @@ fn mer_exe() -> String {
         .map_or_else(|| "mer".to_owned(), |path| path.to_string_lossy().into_owned())
 }
 
+fn plan_antigravity(home: &Path, exe: &str) -> Result<HookPlan, String> {
+    let path = home.join(".gemini/config/hooks.json");
+    let current = match std::fs::read_to_string(&path) {
+        Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text)
+            .map_err(|error| format!("{} is not valid JSON: {error}", path.display()))?,
+        _ => serde_json::json!({}),
+    };
+    let command = format!("{exe} hook --agent antigravity");
+    let (patched, changed) = mer_agents::patch_antigravity_hooks(current, &command)
+        .map_err(|error| error.to_string())?;
+    let new_text =
+        serde_json::to_string_pretty(&patched).map_err(|error| error.to_string())? + "\n";
+    let summary = vec![
+        format!("Will edit {} (a backup is kept as hooks.json.bak-mer):", path.display()),
+        "mer → SessionStart, PreInvocation, PreToolUse (ask_question), PostToolUse (ask_question) and Stop will run:"
+            .to_owned(),
+        command,
+        "Other hooks are left as they are.".to_owned(),
+    ];
+    Ok(HookPlan { target: HookTarget::Antigravity, path, new_text, changed, summary })
+}
+
 fn plan_claude(home: &Path, exe: &str) -> Result<HookPlan, String> {
     let path = home.join(".claude/settings.json");
     let current = match std::fs::read_to_string(&path) {
@@ -1067,6 +1112,7 @@ fn plan_shell(home: &Path) -> HookPlan {
 /// Backs up the existing file, then writes the new text atomically.
 fn apply_plan(plan: &HookPlan) -> Result<String, String> {
     let name = match plan.target {
+        HookTarget::Antigravity => "Antigravity hooks",
         HookTarget::Claude => "Claude Code hooks",
         HookTarget::Codex => "Codex notifications",
         HookTarget::Shell => "Shell integration",
@@ -1238,5 +1284,43 @@ mod tests {
 
         std::fs::write(dir.join("config.toml"), "notify = [\"other\"]\n").expect("write");
         assert!(plan_codex(home.path(), "/bin/mer").is_err());
+    }
+
+    #[test]
+    fn antigravity_plan_creates_backs_up_and_is_idempotent() {
+        let home = tempfile::tempdir().expect("temp home");
+        let dir = home.path().join(".gemini/config");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(
+            dir.join("hooks.json"),
+            r#"{"user":{"Stop":[{"type":"command","command":"echo hi"}]}}"#,
+        )
+        .expect("write");
+
+        let plan = plan_antigravity(home.path(), "/bin/mer").expect("plans");
+        assert!(plan.changed);
+        assert!(plan.summary.iter().any(|line| line.contains("/bin/mer hook --agent antigravity")));
+        apply_plan(&plan).expect("applies");
+
+        let written = std::fs::read_to_string(dir.join("hooks.json")).expect("read");
+        assert!(written.contains("\"user\""));
+        assert!(written.contains("\"mer\""));
+        assert!(written.contains("PreInvocation"));
+        let backup = std::fs::read_to_string(dir.join("hooks.json.bak-mer")).expect("backup");
+        assert_eq!(backup, r#"{"user":{"Stop":[{"type":"command","command":"echo hi"}]}}"#);
+
+        assert!(!plan_antigravity(home.path(), "/bin/mer").expect("plans again").changed);
+
+        // Fresh file creation when ~/.gemini/config/hooks.json does not exist yet.
+        let fresh_home = tempfile::tempdir().expect("fresh home");
+        let fresh_plan = plan_antigravity(fresh_home.path(), "/bin/mer").expect("fresh plan");
+        assert!(fresh_plan.changed);
+        apply_plan(&fresh_plan).expect("applies fresh");
+        assert!(fresh_home.path().join(".gemini/config/hooks.json").exists());
+
+        // Invalid JSON is rejected without touching the file.
+        std::fs::write(dir.join("hooks.json"), "{ not json").expect("write invalid");
+        assert!(plan_antigravity(home.path(), "/bin/mer").is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("hooks.json")).expect("read"), "{ not json");
     }
 }

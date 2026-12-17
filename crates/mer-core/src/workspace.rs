@@ -882,6 +882,25 @@ impl Workspace {
         }
     }
 
+    /// Updates the git branch of every pane sharing `git_dir` (even busy or background panes).
+    /// Leaves node version and prompt state untouched. Returns the ids of panes that changed.
+    pub fn sync_branch_for_git_dir(&mut self, git_dir: &Path, branch: Option<&str>) -> Vec<PaneId> {
+        let mut updated = Vec::new();
+        for space in &mut self.spaces {
+            for tab in &mut space.tabs {
+                for pane in tab.panes.values_mut() {
+                    if pane.context.git_dir.as_deref() == Some(git_dir)
+                        && pane.context.branch.as_deref() != branch
+                    {
+                        pane.context.branch = branch.map(str::to_owned);
+                        updated.push(pane.id);
+                    }
+                }
+            }
+        }
+        updated
+    }
+
     pub fn set_pane_cwd(&mut self, id: PaneId, cwd: Option<PathBuf>) {
         if let Some(pane) = self.pane_mut(id) {
             pane.cwd = cwd;
@@ -1696,5 +1715,69 @@ mod tests {
             Workspace::from_data(data).unwrap_err(),
             InvalidData("terminal with more than one tab")
         );
+    }
+
+    #[test]
+    fn sync_branch_updates_busy_pane_in_same_repo_without_touching_node() {
+        let (mut ws, ids) = with_tabs(2);
+        let repo = PathBuf::from("/repo/.git");
+        let cwd = PathBuf::from("/repo");
+        ws.set_pane_context(
+            ids[0],
+            PaneContext {
+                cwd: Some(cwd.clone()),
+                git_dir: Some(repo.clone()),
+                branch: Some("main".into()),
+                at_prompt: true,
+                ..PaneContext::default()
+            },
+        );
+        ws.set_pane_context(
+            ids[1],
+            PaneContext {
+                cwd: Some(cwd.clone()),
+                git_dir: Some(repo.clone()),
+                branch: Some("main".into()),
+                node: Some("v22.11.0".into()),
+                need_read_for: Some((cwd, Some("main".into()))),
+                at_prompt: false,
+                ..PaneContext::default()
+            },
+        );
+
+        let changed = ws.sync_branch_for_git_dir(&repo, Some("feat/zen"));
+        assert_eq!(changed, vec![ids[0], ids[1]]);
+        let busy = ws.pane(ids[1]).unwrap();
+        assert_eq!(busy.context.branch.as_deref(), Some("feat/zen"));
+        assert!(!busy.context.at_prompt);
+        assert_eq!(busy.context.node.as_deref(), Some("v22.11.0"));
+        assert!(busy.context.needs_node_lookup());
+    }
+
+    #[test]
+    fn sync_branch_ignores_panes_in_other_repos() {
+        let (mut ws, ids) = with_tabs(2);
+        let repo_a = PathBuf::from("/repo-a/.git");
+        let repo_b = PathBuf::from("/repo-b/.git");
+        ws.set_pane_context(
+            ids[0],
+            PaneContext {
+                git_dir: Some(repo_a.clone()),
+                branch: Some("main".into()),
+                ..PaneContext::default()
+            },
+        );
+        ws.set_pane_context(
+            ids[1],
+            PaneContext {
+                git_dir: Some(repo_b),
+                branch: Some("develop".into()),
+                ..PaneContext::default()
+            },
+        );
+
+        let changed = ws.sync_branch_for_git_dir(&repo_a, Some("fix/1"));
+        assert_eq!(changed, vec![ids[0]]);
+        assert_eq!(ws.pane(ids[1]).unwrap().context.branch.as_deref(), Some("develop"));
     }
 }

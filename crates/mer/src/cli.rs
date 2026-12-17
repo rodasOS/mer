@@ -1,8 +1,9 @@
 //! Command line: opening the window, `mer hook` (called by agents) and `mer ctl`.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use mer_agents::HookKind;
@@ -48,6 +49,12 @@ pub enum Command {
     },
     /// Close the running instance and everything running in it.
     Quit,
+    /// Bridge a mobile SSH session (`mer-mobile`) to the running `mer` instance over stdio.
+    Bridge {
+        /// Relay framed CBOR `v2` messages over stdin/stdout (required).
+        #[arg(long)]
+        stdio: bool,
+    },
     /// Control the running instance.
     Ctl {
         #[command(subcommand)]
@@ -62,6 +69,7 @@ pub enum ShellKind {
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Agent {
+    Antigravity,
     Claude,
     Codex,
 }
@@ -69,6 +77,7 @@ pub enum Agent {
 impl Agent {
     const fn name(self) -> &'static str {
         match self {
+            Self::Antigravity => "antigravity",
             Self::Claude => "claude",
             Self::Codex => "codex",
         }
@@ -194,6 +203,12 @@ pub fn run() -> ExitCode {
         }
         Some(Command::Ctl { command }) => run_ctl(&command),
         Some(Command::Quit) => run_ctl(&Ctl::Quit),
+        Some(Command::Bridge { stdio }) => {
+            if !stdio {
+                return fail("pass --stdio to run the mobile bridge");
+            }
+            crate::bridge::run_stdio(socket().as_deref())
+        }
         None => run_ui(cli.exec),
     }
 }
@@ -219,21 +234,35 @@ fn run_ui(command: Option<Vec<String>>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Short IPC cap so a stalled `mer` process never slows down an agent's hook loop.
+const HOOK_IPC_TIMEOUT: Duration = Duration::from_millis(300);
+
 fn run_hook(agent: Agent, argv_payload: Option<&str>) {
+    // Antigravity parses hook stdout strictly as protojson and requires an explicit `decision`
+    // on `PreToolUse`, even when the terminal is not hosted by `mer`.
+    let antigravity_text = if agent == Agent::Antigravity {
+        let stdin = read_stdin();
+        let reply = mer_agents::antigravity_hook_response(stdin.as_deref().unwrap_or_default());
+        let _ = writeln!(std::io::stdout().lock(), "{reply}");
+        stdin
+    } else {
+        None
+    };
     let Ok(pane) = std::env::var(ENV_PANE_ID) else { return };
     let Some(path) = socket() else { return };
     let text = match (agent, argv_payload) {
+        (Agent::Antigravity, _) => antigravity_text,
         (Agent::Codex, payload) => payload.map(str::to_owned),
         (Agent::Claude, _) => read_stdin(),
     };
     let Some(request) = text.and_then(|t| hook_request(agent, &pane, &t)) else { return };
-    let _ = Client::send(&path, &request);
+    let _ = Client::send_with_timeout(&path, &request, HOOK_IPC_TIMEOUT);
 }
 
 fn read_stdin() -> Option<String> {
-    let mut text = String::new();
-    std::io::stdin().take(1 << 20).read_to_string(&mut text).ok()?;
-    Some(text)
+    let mut bytes = Vec::new();
+    std::io::stdin().take(1 << 20).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn run_ctl(command: &Ctl) -> ExitCode {
@@ -267,6 +296,7 @@ fn fail(message: &str) -> ExitCode {
 /// Builds the IPC request for a `mer hook` call; `None` when the payload is not understood.
 fn hook_request(agent: Agent, pane: &str, payload: &str) -> Option<Request> {
     let (kind, session_id): (HookKind, Option<String>) = match agent {
+        Agent::Antigravity => mer_agents::parse_antigravity_payload(payload)?,
         Agent::Claude => mer_agents::parse_claude_payload(payload)?,
         Agent::Codex => mer_agents::parse_codex_payload(payload)?,
     };
@@ -385,6 +415,8 @@ mod tests {
         );
         let cli = parse(&["hook", "--agent", "claude"]);
         assert_eq!(cli.command, Some(Command::Hook { agent: Agent::Claude, payload: None }));
+        let cli = parse(&["hook", "--agent", "antigravity"]);
+        assert_eq!(cli.command, Some(Command::Hook { agent: Agent::Antigravity, payload: None }));
         assert!(Cli::try_parse_from(["mer", "hook", "--agent", "other"]).is_err());
     }
 
@@ -514,6 +546,17 @@ mod tests {
             })
         );
         assert_eq!(hook_request(Agent::Claude, "p", "garbage"), None);
+        let agy = r#"{"hookEventName":"PreInvocation","conversationId":"c-1"}"#;
+        assert_eq!(
+            hook_request(Agent::Antigravity, "p", agy),
+            Some(Request::Hook {
+                pane: "p".into(),
+                agent: "antigravity".into(),
+                kind: HookKind::Working,
+                session_id: Some("c-1".into()),
+            })
+        );
+        assert_eq!(hook_request(Agent::Antigravity, "p", "garbage"), None);
     }
 
     #[test]
@@ -534,6 +577,17 @@ mod tests {
             Some(Command::Ctl {
                 command: Ctl::Terminal { command: TerminalCmd::New { cwd: Some("/tmp".into()) } }
             })
+        );
+    }
+
+    #[test]
+    fn bridge_command_parses_and_exits_75_without_an_instance() {
+        let cli = parse(&["bridge", "--stdio"]);
+        assert_eq!(cli.command, Some(Command::Bridge { stdio: true }));
+        let missing = PathBuf::from("/tmp/mer-nonexistent-bridge-test.sock");
+        assert_eq!(
+            crate::bridge::run_stdio(Some(&missing)),
+            ExitCode::from(mer_bridge_proto::EXIT_NO_INSTANCE)
         );
     }
 

@@ -53,9 +53,18 @@ pub fn parse_head(text: &str) -> Option<Head> {
     is_id.then(|| Head::Detached(text.chars().take(7).collect()))
 }
 
+/// Where `cwd` is on in its repository, together with its canonical `.git` directory (or
+/// worktree gitdir). Returns `None` outside a repository.
+pub fn current_head_with_dir(cwd: &Path) -> Option<(PathBuf, Head)> {
+    let git_dir = find_git_dir(cwd)?;
+    let head = parse_head(&fs::read_to_string(git_dir.join("HEAD")).ok()?)?;
+    let canonical = fs::canonicalize(&git_dir).unwrap_or(git_dir);
+    Some((canonical, head))
+}
+
 /// Where `cwd` is on in its repository, or `None` outside one.
 pub fn current_head(cwd: &Path) -> Option<Head> {
-    parse_head(&fs::read_to_string(find_git_dir(cwd)?.join("HEAD")).ok()?)
+    current_head_with_dir(cwd).map(|(_, head)| head)
 }
 
 /// Branch names from `git for-each-ref` output, one per line.
@@ -179,5 +188,37 @@ mod tests {
         assert_eq!(list_branches(dir.path()).first().map(String::as_str), Some("main"));
         assert!(list_branches(dir.path()).contains(&"older".to_owned()));
         assert!(list_branches(&dir.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn repo_root_and_subfolder_share_git_dir() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join(".git")).unwrap();
+        fs::write(root.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let deep = root.path().join("a/b/c");
+        fs::create_dir_all(&deep).unwrap();
+        let (root_dir, root_head) = current_head_with_dir(root.path()).unwrap();
+        let (deep_dir, deep_head) = current_head_with_dir(&deep).unwrap();
+        assert_eq!(root_dir, deep_dir);
+        assert_eq!(root_head, Head::Branch("main".into()));
+        assert_eq!(deep_head, Head::Branch("main".into()));
+    }
+
+    #[test]
+    fn worktree_has_distinct_git_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let main_git = root.path().join("main/.git");
+        let admin = main_git.join("worktrees/feature");
+        fs::create_dir_all(&admin).unwrap();
+        fs::write(main_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(admin.join("HEAD"), "ref: refs/heads/feature\n").unwrap();
+        let tree = root.path().join("feature");
+        fs::create_dir_all(&tree).unwrap();
+        fs::write(tree.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        let (main_dir, main_head) = current_head_with_dir(&root.path().join("main")).unwrap();
+        let (tree_dir, tree_head) = current_head_with_dir(&tree).unwrap();
+        assert_ne!(main_dir, tree_dir);
+        assert_eq!(main_head, Head::Branch("main".into()));
+        assert_eq!(tree_head, Head::Branch("feature".into()));
     }
 }

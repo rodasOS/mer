@@ -3,13 +3,14 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
+use crate::bridge::{BridgeEvent, is_bridge_upgrade, serve_bridge};
 use crate::client::Client;
 use crate::protocol::{IpcError, Request, Response, decode_request, encode_response};
 
@@ -40,12 +41,30 @@ pub struct Server {
     stop: Arc<AtomicBool>,
 }
 
+type BoundServer = (Server, UnboundedReceiver<Incoming>, Option<UnboundedReceiver<BridgeEvent>>);
+
 impl Server {
-    /// Binds the socket and starts serving; requests arrive on the returned receiver.
+    /// Binds the socket and starts serving `v1` requests; requests arrive on the returned receiver.
     ///
     /// # Errors
     /// [`IpcError::AlreadyRunning`] when a live instance owns the socket, or an i/o error.
     pub fn bind(path: &Path) -> Result<(Self, UnboundedReceiver<Incoming>), IpcError> {
+        let (server, rx, _bridge_rx) = Self::bind_internal(path, false)?;
+        Ok((server, rx))
+    }
+
+    /// Binds the socket and serves both `v1` JSON requests and upgraded `v2` CBOR bridge streams.
+    ///
+    /// # Errors
+    /// [`IpcError::AlreadyRunning`] when a live instance owns the socket, or an i/o error.
+    pub fn bind_with_bridge(
+        path: &Path,
+    ) -> Result<(Self, UnboundedReceiver<Incoming>, UnboundedReceiver<BridgeEvent>), IpcError> {
+        let (server, rx, bridge_rx) = Self::bind_internal(path, true)?;
+        Ok((server, rx, bridge_rx.expect("bridge channel enabled")))
+    }
+
+    fn bind_internal(path: &Path, enable_bridge: bool) -> Result<BoundServer, IpcError> {
         if let Some(dir) = path.parent() {
             fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
             // A `mer` directory made by an older version, or by hand, may be looser than 0700.
@@ -63,8 +82,15 @@ impl Server {
         let listener = UnixListener::bind(path)?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         let (tx, rx) = unbounded();
+        let (bridge_tx, bridge_rx) = if enable_bridge {
+            let (btx, brx) = unbounded();
+            (Some(btx), Some(brx))
+        } else {
+            (None, None)
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let accept_stop = Arc::clone(&stop);
+        let next_bridge_id = Arc::new(AtomicU64::new(1));
         thread::Builder::new().name("mer-ipc-accept".to_owned()).spawn(move || {
             for stream in listener.incoming() {
                 if accept_stop.load(Ordering::Acquire) {
@@ -72,12 +98,14 @@ impl Server {
                 }
                 let Ok(stream) = stream else { continue };
                 let tx = tx.clone();
-                let _ = thread::Builder::new()
-                    .name("mer-ipc-conn".to_owned())
-                    .spawn(move || handle(stream, &tx));
+                let bridge_tx = bridge_tx.clone();
+                let next_bridge_id = Arc::clone(&next_bridge_id);
+                let _ = thread::Builder::new().name("mer-ipc-conn".to_owned()).spawn(move || {
+                    handle(stream, &tx, bridge_tx.as_ref(), &next_bridge_id);
+                });
             }
         })?;
-        Ok((Self { path: path.to_owned(), stop }, rx))
+        Ok((Self { path: path.to_owned(), stop }, rx, bridge_rx))
     }
 }
 
@@ -90,17 +118,35 @@ impl Drop for Server {
     }
 }
 
-fn handle(stream: UnixStream, tx: &UnboundedSender<Incoming>) {
+fn handle(
+    stream: UnixStream,
+    tx: &UnboundedSender<Incoming>,
+    bridge_tx: Option<&UnboundedSender<BridgeEvent>>,
+    next_bridge_id: &AtomicU64,
+) {
     if stream.set_read_timeout(Some(IO_TIMEOUT)).is_err()
         || stream.set_write_timeout(Some(IO_TIMEOUT)).is_err()
     {
         return;
     }
+    let Ok(reader_stream) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(reader_stream);
     let mut line = String::new();
-    let read = match stream.try_clone() {
-        Ok(reader) => BufReader::new(reader.take(MAX_LINE)).read_line(&mut line),
-        Err(_) => return,
-    };
+    let read = reader.by_ref().take(MAX_LINE).read_line(&mut line);
+
+    if read.is_ok() && !line.is_empty() && is_bridge_upgrade(&line) {
+        if let Some(bridge_tx) = bridge_tx {
+            let id = next_bridge_id.fetch_add(1, Ordering::Relaxed);
+            serve_bridge(reader, stream, id, bridge_tx);
+            return;
+        }
+        let mut stream = stream;
+        let _ = stream
+            .write_all(&encode_response(&Response::Error("bridge upgrade unavailable".to_owned())));
+        let _ = stream.flush();
+        return;
+    }
+
     let response = if read.is_err() || line.is_empty() {
         Response::Error("no request received".to_owned())
     } else {

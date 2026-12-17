@@ -34,6 +34,8 @@ pub enum NodeFit {
 pub struct PaneContext {
     /// Folder of the shell, as it reported at its last prompt.
     pub cwd: Option<PathBuf>,
+    /// Canonical `.git` directory (or worktree gitdir) used to sync sibling panes in the same repo.
+    pub git_dir: Option<PathBuf>,
     /// Current git branch (or a short commit id when detached). `None` outside a repository.
     pub branch: Option<String>,
     /// Active node version, as the chosen version manager (fnm or nvm) reports it.

@@ -9,9 +9,9 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    Anchor, AnyElement, ClickEvent, Context, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, SharedString,
-    StatefulInteractiveElement, Styled, anchored, div, prelude::FluentBuilder as _,
+    Anchor, AnyElement, ClickEvent, Context, FontWeight, Hsla, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, SharedString,
+    StatefulInteractiveElement, Styled, anchored, div, point, prelude::FluentBuilder as _, svg,
 };
 use mer_agents::{NodeManager, ShellReport};
 use mer_core::{Accent, NodeFit, NodeNeed, PaneContext, PaneId, filter_items};
@@ -19,6 +19,9 @@ use mer_core::{Accent, NodeFit, NodeNeed, PaneContext, PaneId, filter_items};
 use super::{Focus, WorkspaceView};
 use crate::settings::AppSettings;
 use crate::theme::accent_color;
+
+const NODE_HEX_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor"><path d="M8 1.5L13.63 4.75v6.5L8 14.5 2.37 11.25v-6.5L8 1.5Z"/></svg>"#;
+const GIT_BRANCH_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor"><path fill-rule="evenodd" d="M4.5 2a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm0 1.15a.85.85 0 1 1 0 1.7.85.85 0 0 1 0-1.7Z"/><path fill-rule="evenodd" d="M4.5 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm0 1.15a.85.85 0 1 1 0 1.7.85.85 0 0 1 0-1.7Z"/><path fill-rule="evenodd" d="M11.5 2.75a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm0 1.15a.85.85 0 1 1 0 1.7.85.85 0 0 1 0-1.7Z"/><rect x="3.85" y="5.5" width="1.3" height="5"/><path d="M10.85 6.25v.5c0 .97-.78 1.75-1.75 1.75H5.15v1.3H9.1a3.05 3.05 0 0 0 3.05-3.05v-.5h-1.3Z"/></svg>"#;
 
 /// Rows the picker shows at once; the list scrolls to keep the selected row in view.
 const PICKER_ROWS: usize = 8;
@@ -137,6 +140,7 @@ impl WorkspaceView {
             // A different folder may be a different repository: forget the branch until read.
             if context.cwd != report.cwd {
                 context.branch = None;
+                context.git_dir = None;
             }
             context.at_prompt = true;
             let node = manager.report(&report).clone();
@@ -144,33 +148,82 @@ impl WorkspaceView {
             context.cwd = report.cwd;
         });
         let Some(cwd) = cwd else { return };
+        Self::spawn_branch_lookup(id, cwd, cx);
+        if id == self.model.focused_pane() {
+            self.refresh_inspector(true, cx);
+        }
+    }
+
+    /// Reads `.git/HEAD` off the UI thread for `id` (used when focusing a pane, regaining window
+    /// focus, or receiving an agent hook so busy/agent panes keep their branch current).
+    pub(super) fn refresh_branch(&mut self, id: PaneId, cx: &mut Context<Self>) {
+        if !Self::chips_enabled(cx) {
+            return;
+        }
+        let Some(cwd) = self
+            .model
+            .pane(id)
+            .and_then(|pane| pane.context.cwd.clone().or_else(|| pane.cwd.clone()))
+        else {
+            return;
+        };
+        if id == self.model.focused_pane() {
+            self.refresh_inspector(false, cx);
+        }
+        Self::spawn_branch_lookup(id, cwd, cx);
+    }
+
+    fn spawn_branch_lookup(id: PaneId, cwd: PathBuf, cx: &mut Context<Self>) {
         // `.git/HEAD` is tiny, but it is still the disk: read it off the interface thread.
         cx.spawn(async move |this, cx| {
             let lookup = cwd.clone();
             let head = cx
                 .background_executor()
-                .spawn(async move { mer_agents::current_head(&lookup) })
+                .spawn(async move { mer_agents::current_head_with_dir(&lookup) })
                 .await;
-            let branch = head.map(|head| head.label().to_owned());
-            let _ = this.update(cx, |this, cx| this.apply_branch(id, &cwd, branch, cx));
+            let (git_dir, branch) = match head {
+                Some((dir, head)) => (Some(dir), Some(head.label().to_owned())),
+                None => (None, None),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.apply_branch(id, &cwd, git_dir.as_deref(), branch.as_deref(), cx);
+            });
         })
         .detach();
     }
 
-    /// Stores a branch read for `cwd`, unless the pane has moved on since.
+    /// Stores a branch read for `cwd`, unless the pane has moved on since, and syncs any sibling
+    /// panes sharing the same `.git` directory (including panes occupied by an agent).
     fn apply_branch(
         &mut self,
         id: PaneId,
         cwd: &PathBuf,
-        branch: Option<String>,
+        git_dir: Option<&Path>,
+        branch: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        self.update_context(id, cx, |context| {
-            if context.cwd.as_ref() == Some(cwd) {
-                context.branch = branch;
+        let same_cwd = self
+            .model
+            .pane(id)
+            .is_some_and(|pane| pane.context.cwd.as_ref().or(pane.cwd.as_ref()) == Some(cwd));
+        if same_cwd {
+            self.update_context(id, cx, |context| {
+                context.git_dir = git_dir.map(Path::to_path_buf);
+                context.branch = branch.map(str::to_owned);
+            });
+            self.lookup_node_need(id, cx);
+        }
+        if let Some(dir) = git_dir {
+            let synced = self.model.sync_branch_for_git_dir(dir, branch);
+            if !synced.is_empty() {
+                cx.notify();
+                for other in synced {
+                    if other != id {
+                        self.lookup_node_need(other, cx);
+                    }
+                }
             }
-        });
-        self.lookup_node_need(id, cx);
+        }
     }
 
     /// Reads what the project asks for (`.nvmrc`), lazily: only the first time this folder and
@@ -428,22 +481,24 @@ impl WorkspaceView {
             }
             _ => (green, node.to_owned(), None, Vec::new()),
         };
-        Chip { kind: PickerKind::Node, glyph: "⬢", glyph_color, label, label_color, notes }
+        Chip { kind: PickerKind::Node, icon: NODE_HEX_SVG, glyph_color, label, label_color, notes }
     }
 
-    /// The strip under a terminal with its chips. `None` when there is nothing to show.
-    pub(super) fn render_context_strip(
+    /// Rounded-rect hairline chips in the top bar for the active pane's node version and git branch.
+    pub(super) fn render_top_context_chips(
         &self,
         id: PaneId,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> Vec<AnyElement> {
         if !Self::chips_enabled(cx) {
-            return None;
+            return Vec::new();
         }
-        let pane = self.model.pane(id)?;
+        let Some(pane) = self.model.pane(id) else {
+            return Vec::new();
+        };
         let context = &pane.context;
         if !context.has_chips() {
-            return None;
+            return Vec::new();
         }
         // Cheap and without `/proc`: a program is known to run, or the shell is mid-command.
         let busy = pane.program.is_some() || !context.at_prompt;
@@ -453,7 +508,7 @@ impl WorkspaceView {
             context.node.as_deref().map(|node| self.node_chip(context, node, hint, manager)),
             context.branch.as_ref().map(|branch| Chip {
                 kind: PickerKind::Branch,
-                glyph: "⎇",
+                icon: GIT_BRANCH_SVG,
                 glyph_color: self.palette.chrome.accent,
                 label: branch.clone(),
                 label_color: None,
@@ -463,67 +518,76 @@ impl WorkspaceView {
         .into_iter()
         .flatten()
         .collect();
-        let hover = self.palette.hover();
-        let (text, dim) = (self.palette.chrome.text, self.palette.chrome.text_dim);
 
-        Some(
-            div()
-                .flex_none()
-                .h(self.ui_px(28.0))
-                .px_2()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .border_t_1()
-                .border_color(self.palette.hairline())
-                .children(chips.into_iter().map(|chip| {
-                    let kind = chip.kind;
-                    let title = match kind {
-                        PickerKind::Branch => "Switch git branch",
-                        PickerKind::Node => "Switch node version",
-                    };
-                    let mut details = chip.notes;
-                    if busy {
-                        details
-                            .push("Available when the shell is waiting at its prompt".to_owned());
-                    }
-                    div()
-                        .id(match kind {
-                            PickerKind::Branch => "chip-branch",
-                            PickerKind::Node => "chip-node",
-                        })
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .h(self.ui_px(20.0))
-                        .px_2()
-                        .rounded_full()
-                        .bg(hover)
-                        .text_xs()
-                        .text_color(dim)
-                        .when(busy, |chip| chip.opacity(0.5))
-                        .when(!busy, |chip| {
-                            chip.cursor_pointer().hover(move |chip| chip.text_color(text))
-                        })
-                        .tooltip(crate::tooltip::tip(&self.palette, title, details))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
-                            this.open_picker(kind, id, event.position(), cx);
-                        }))
-                        .child(div().text_color(chip.glyph_color).child(chip.glyph))
-                        .child(
-                            div()
-                                .when_some(chip.label_color, gpui::Styled::text_color)
-                                .child(SharedString::from(chip.label)),
-                        )
-                }))
-                .into_any_element(),
-        )
+        let border = self.palette.card_border();
+        let chip_fill = self.palette.chrome.sidebar;
+        let hover_fill = self.palette.background;
+        let text = self.palette.chrome.text;
+        let drop_y = self.ui_px(14.0);
+
+        chips
+            .into_iter()
+            .map(|chip| {
+                let kind = chip.kind;
+                let title = match kind {
+                    PickerKind::Branch => "Switch git branch",
+                    PickerKind::Node => "Switch node version",
+                };
+                let mut details = chip.notes;
+                if busy {
+                    details.push("Available when the shell is waiting at its prompt".to_owned());
+                }
+                div()
+                    .id(match kind {
+                        PickerKind::Branch => "chip-branch",
+                        PickerKind::Node => "chip-node",
+                    })
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(self.ui_px(6.0))
+                    .h(self.ui_px(26.0))
+                    .px(self.ui_px(10.0))
+                    .rounded_lg()
+                    .bg(chip_fill)
+                    .border_1()
+                    .border_color(border)
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(text)
+                    .when(busy, |chip| chip.opacity(0.55))
+                    .when(!busy, |chip| {
+                        chip.cursor_pointer().hover(move |chip| chip.bg(hover_fill))
+                    })
+                    .tooltip(crate::tooltip::tip(&self.palette, title, details))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
+                        this.open_picker(
+                            kind,
+                            id,
+                            point(event.position().x, event.position().y + drop_y),
+                            cx,
+                        );
+                    }))
+                    .child(
+                        svg()
+                            .data(chip.icon)
+                            .size(self.ui_px(12.5))
+                            .flex_none()
+                            .text_color(chip.glyph_color),
+                    )
+                    .child(
+                        div()
+                            .when_some(chip.label_color, gpui::Styled::text_color)
+                            .child(SharedString::from(chip.label)),
+                    )
+                    .into_any_element()
+            })
+            .collect()
     }
 
-    /// The open picker: a search box over a short list, above the chip that opened it.
+    /// The open picker: a search box over a short list, below the chip that opened it.
     #[allow(clippy::too_many_lines)] // one builder chain
     pub(super) fn render_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let picker = self.picker.as_ref()?;
@@ -656,7 +720,7 @@ impl WorkspaceView {
                 )
                 .child(
                     anchored()
-                        .anchor(Anchor::BottomLeft)
+                        .anchor(Anchor::TopRight)
                         .position(picker.position)
                         .snap_to_window()
                         .child(panel),
@@ -669,7 +733,7 @@ impl WorkspaceView {
 /// One chip of the strip, ready to draw.
 struct Chip {
     kind: PickerKind,
-    glyph: &'static str,
+    icon: &'static [u8],
     glyph_color: Hsla,
     label: String,
     /// Colors the label when something is worth noticing (the version differs).

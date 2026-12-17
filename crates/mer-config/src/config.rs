@@ -68,6 +68,7 @@ pub struct Appearance {
 }
 
 /// Terminal behaviour.
+#[allow(clippy::struct_excessive_bools)] // independent feature toggles in config.toml
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Terminal {
@@ -84,6 +85,10 @@ pub struct Terminal {
     /// Which node version manager the chip and its list follow. Reading and switching only:
     /// `mer` never runs it to find out.
     pub node_manager: NodeManager,
+    /// Show the git changes badge in the top bar and the Changes / Files inspector in the sidebar.
+    pub git_inspector: bool,
+    /// Watch `.git/index` and `.git/HEAD` while the Changes panel or diff viewer is open.
+    pub git_watch_index: bool,
 }
 
 /// Space (workspace) behaviour.
@@ -162,6 +167,8 @@ impl Default for Terminal {
             context_chips: true,
             node_version_hint: true,
             node_manager: NodeManager::default(),
+            git_inspector: true,
+            git_watch_index: true,
         }
     }
 }
@@ -223,7 +230,13 @@ mod tests {
         assert!((c.appearance.ui_scale - 1.0).abs() < f32::EPSILON);
         assert_eq!(c.terminal.shell, None);
         assert_eq!(c.terminal.scrollback, 10_000);
-        assert!(c.terminal.scrollbar && c.terminal.context_chips && c.terminal.node_version_hint);
+        assert!(
+            c.terminal.scrollbar
+                && c.terminal.context_chips
+                && c.terminal.node_version_hint
+                && c.terminal.git_inspector
+                && c.terminal.git_watch_index
+        );
         assert_eq!(c.terminal.node_manager, NodeManager::Fnm, "fnm unless told otherwise");
         assert_eq!(c.spaces.auto_sleep_minutes, 0);
         assert!(c.spaces.restore_scrollback);

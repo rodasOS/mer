@@ -9,6 +9,7 @@ description.workspace = true
 repository.workspace = true
 
 [dependencies]
+mer-bridge-proto.workspace = true
 mer-core.workspace = true
 mer-term.workspace = true
 mer-agents.workspace = true

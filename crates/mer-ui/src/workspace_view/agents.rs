@@ -259,12 +259,18 @@ impl WorkspaceView {
         if entry.status == before && !new_session && !first_report {
             return;
         }
+        let refresh = matches!(kind, HookKind::Done | HookKind::Waiting)
+            || entry.status != before
+            || first_report;
 
         if on_screen && entry.status == AgentStatus::Done {
             entry.status = AgentStatus::Idle;
         }
         let (name, status, session_id) =
             (entry.name.clone(), entry.status, entry.session_id.clone());
+        if refresh {
+            self.refresh_branch(pane, cx);
+        }
 
         self.model.set_pane_agent(pane, Some(AgentMemo { kind: name.clone(), session_id }));
         let agents = &cx.global::<AppSettings>().config.agents;
@@ -276,6 +282,7 @@ impl WorkspaceView {
         if needs_you && sound {
             self.play_attention_sound(status, cx);
         }
+        self.broadcast_bridge_agent_state(pane, &name, status, true, cx);
         self.persist(cx);
         cx.notify();
     }
@@ -311,9 +318,10 @@ impl WorkspaceView {
 
     /// Desktop notification (KDE) for an agent that wants the user.
     fn notify_attention(&self, name: &str, status: AgentStatus, pane: PaneId) {
+        let display = mer_agents::display_name(name);
         let summary = match status {
-            AgentStatus::Waiting => format!("{name} needs you"),
-            _ => format!("{name} finished"),
+            AgentStatus::Waiting => format!("{display} needs you"),
+            _ => format!("{display} finished"),
         };
         self.notify_desktop(summary, pane);
     }
@@ -358,20 +366,77 @@ impl WorkspaceView {
         }
     }
 
-    /// Most urgent agent state among a space's panes.
-    pub(super) fn space_agent_status(&self, index: usize) -> Option<AgentStatus> {
+    /// Most urgent agent `(name, status)` among a space's panes.
+    pub(super) fn space_agent(&self, index: usize) -> Option<(&str, AgentStatus)> {
         self.model
             .space_panes(index)
             .iter()
-            .filter_map(|pane| self.agents.get(&pane.id).map(|agent| agent.status))
-            .max_by_key(|status| rank(*status))
+            .filter_map(|pane| {
+                self.agents.get(&pane.id).map(|agent| (agent.name.as_str(), agent.status))
+            })
+            .max_by_key(|(_, status)| rank(*status))
     }
 
-    pub(super) fn tab_agent_status(&self, tab: &Tab) -> Option<AgentStatus> {
+    /// Most urgent agent state among a space's panes.
+    pub(super) fn space_agent_status(&self, index: usize) -> Option<AgentStatus> {
+        self.space_agent(index).map(|(_, status)| status)
+    }
+
+    /// Most urgent agent `(name, status)` among a tab's panes.
+    pub(super) fn tab_agent(&self, tab: &Tab) -> Option<(&str, AgentStatus)> {
         tab.pane_ids()
             .iter()
-            .filter_map(|id| self.agents.get(id).map(|agent| agent.status))
-            .max_by_key(|status| rank(*status))
+            .filter_map(|id| self.agents.get(id).map(|agent| (agent.name.as_str(), agent.status)))
+            .max_by_key(|(_, status)| rank(*status))
+    }
+
+    /// Squircle badge with the agent's official logo and a corner status indicator.
+    pub(super) fn render_agent_avatar(
+        &self,
+        agent_name: &str,
+        status: AgentStatus,
+        box_size: f32,
+        logo_size: f32,
+        dot_size: f32,
+        cutout_bg: Hsla,
+    ) -> AnyElement {
+        let palette = &self.palette;
+        let color = status_color(palette, status);
+        let border = crate::agent_icons::border_tint(agent_name, palette.is_dark())
+            .map_or_else(|| palette.hairline(), |c| with_alpha(c, 0.32));
+        let dot = div()
+            .size(self.ui_px(dot_size))
+            .rounded_full()
+            .when(status == AgentStatus::Waiting, |dot| dot.border_2().border_color(color))
+            .when(status != AgentStatus::Waiting, |dot| dot.bg(color));
+        let corner = div()
+            .absolute()
+            .bottom(self.ui_px(-2.0))
+            .right(self.ui_px(-2.0))
+            .rounded_full()
+            .bg(cutout_bg)
+            .p(self.ui_px(1.5))
+            .child(dot);
+        div()
+            .relative()
+            .size(self.ui_px(box_size))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(box_size <= 24.0, Styled::rounded_md)
+            .when(box_size > 24.0, Styled::rounded_lg)
+            .bg(with_alpha(palette.chrome.surface, 0.85))
+            .border_1()
+            .border_color(border)
+            .child(crate::agent_icons::render_logo(
+                agent_name,
+                self.ui_px(logo_size),
+                palette.is_dark(),
+                palette.chrome.text_dim,
+            ))
+            .child(corner)
+            .into_any_element()
     }
 
     /// Does this request show something to the user, so the window must be open for it?
@@ -596,6 +661,31 @@ impl WorkspaceView {
                 self.open_menu(MenuTarget::Pane(id), at, cx);
             }
             "sidebar-menu" => self.open_menu(MenuTarget::Sidebar, at, cx),
+            "changes" => self.set_sidebar_tab(super::inspector::SidebarTab::Changes, cx),
+            "files" => self.set_sidebar_tab(super::inspector::SidebarTab::Files, cx),
+            "diff" | "diff-expanded" => {
+                self.set_sidebar_tab(super::inspector::SidebarTab::Changes, cx);
+                if let Some((path, scope)) = self.inspector.status.as_ref().and_then(|s| {
+                    s.unstaged
+                        .first()
+                        .map(|e| (e.path.clone(), mer_git::DiffScope::Worktree))
+                        .or_else(|| {
+                            s.staged.first().map(|e| (e.path.clone(), mer_git::DiffScope::Staged))
+                        })
+                        .or_else(|| {
+                            s.untracked
+                                .first()
+                                .map(|e| (e.path.clone(), mer_git::DiffScope::Untracked))
+                        })
+                }) {
+                    self.open_file_diff(path, scope, cx);
+                    if what == "diff-expanded"
+                        && let Some(open) = self.inspector.diff.as_mut()
+                    {
+                        open.expanded = true;
+                    }
+                }
+            }
             "palette" => self.open_prompt(PromptKind::Commands, String::new(), cx),
             "branch-picker" | "node-picker" => {
                 let kind = if what == "branch-picker" {
@@ -604,7 +694,7 @@ impl WorkspaceView {
                     super::context::PickerKind::Node
                 };
                 let id = self.model.focused_pane();
-                self.open_picker(kind, id, at, cx);
+                self.open_picker(kind, id, gpui::point(px(680.0), px(46.0)), cx);
             }
             "rename-space" => {
                 let index = self.model.active_index();
@@ -638,10 +728,11 @@ impl WorkspaceView {
         self.sync(cx);
         self.focus_active(cx);
         self.persist(cx);
+        self.broadcast_bridge_snapshot(cx);
         cx.notify();
     }
 
-    fn sleep_from_ctl(&mut self, index: usize, cx: &mut Context<Self>) -> Response {
+    pub(super) fn sleep_from_ctl(&mut self, index: usize, cx: &mut Context<Self>) -> Response {
         let Some(space) = self.model.spaces().get(index) else {
             return Response::Error(format!("no space with index {index}"));
         };
@@ -727,13 +818,23 @@ impl WorkspaceView {
             let urgent = status == AgentStatus::Waiting;
             let quiet = status == AgentStatus::Idle;
             let state = agent_state_text(&agent);
+            let display = mer_agents::display_name(&agent.name).to_owned();
             let subtitle =
                 if urgent { format!("Needs your attention · {label}") } else { label.clone() };
+            let avatar = self.render_agent_avatar(
+                &agent.name,
+                status,
+                28.0,
+                18.0,
+                7.0,
+                palette.chrome.sidebar,
+            );
             div()
                 .id(("agent", index))
                 .flex()
-                .flex_col()
-                .gap(self.ui_px(2.0))
+                .flex_row()
+                .items_center()
+                .gap(self.ui_px(8.0))
                 .py(self.ui_px(6.0))
                 .px(self.ui_px(8.0))
                 .rounded_lg()
@@ -748,53 +849,58 @@ impl WorkspaceView {
                 }))
                 .tooltip(crate::tooltip::tip(
                     palette,
-                    agent.name.clone(),
+                    display.clone(),
                     [format!("{state} · {label}")],
                 ))
                 .tooltip_show_delay(crate::tooltip::SHOW_DELAY)
+                .child(avatar)
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(self.ui_px(8.0))
+                        .flex_col()
+                        .gap(self.ui_px(2.0))
                         .child(
                             div()
-                                .size(self.ui_px(if urgent { 10.0 } else { 8.0 }))
-                                .flex_none()
-                                .rounded_full()
-                                .bg(color),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(text)
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(SharedString::from(agent.name)),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
                                 .flex()
+                                .flex_row()
                                 .items_center()
-                                .h(self.ui_px(18.0))
-                                .px(self.ui_px(6.0))
-                                .rounded_full()
-                                .bg(with_alpha(color, if quiet { 0.0 } else { 0.16 }))
+                                .gap(self.ui_px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(text)
+                                        .font_weight(if urgent {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .child(SharedString::from(display)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .h(self.ui_px(18.0))
+                                        .px(self.ui_px(6.0))
+                                        .rounded_full()
+                                        .bg(with_alpha(color, if quiet { 0.0 } else { 0.16 }))
+                                        .text_xs()
+                                        .text_color(color)
+                                        .child(state),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .truncate()
                                 .text_xs()
-                                .text_color(color)
-                                .child(state),
+                                .text_color(if urgent { color } else { dim })
+                                .child(SharedString::from(subtitle)),
                         ),
-                )
-                .child(
-                    div()
-                        .pl(self.ui_px(18.0))
-                        .truncate()
-                        .text_xs()
-                        .text_color(if urgent { color } else { dim })
-                        .child(SharedString::from(subtitle)),
                 )
         });
 
@@ -803,7 +909,6 @@ impl WorkspaceView {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .mt_2()
                 .child(
                     div()
                         .flex()

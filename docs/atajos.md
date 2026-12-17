@@ -29,6 +29,9 @@ unidas con `-`).
 | `focus_left` `focus_right` `focus_up` `focus_down` | `ctrl-shift-` + flecha | Mueve el foco entre paneles |
 | `resize_left` `resize_right` `resize_up` `resize_down` | `alt-shift-` + flecha | Mueve el divisor del panel |
 | `toggle_sidebar` | `ctrl-shift-b` | Oculta o muestra la barra lateral (oculta, no deja ninguna franja; el botón de arriba también la vuelve a mostrar) |
+| `toggle_changes` | `ctrl-shift-g` | Abre o alterna el inspector de cambios git (`Staged` / `Worktree`) en la barra lateral |
+| `toggle_files` | `ctrl-shift-o` | Abre o alterna el explorador perezoso de carpetas (`Files`) en la barra lateral |
+| `toggle_diff_expand` | *(sin tecla)* | Alterna el visor de diff entre modo split y ancho completo |
 | `new_terminal` | *(sin tecla)* | Crea una terminal suelta, fuera de cualquier espacio. `new_tab` dentro de una terminal también crea otra terminal (una terminal suelta no tiene barra de pestañas) |
 | `open_palette` | `ctrl-shift-p` | Paleta de comandos |
 | `open_settings` | `ctrl-,` | Ajustes |
