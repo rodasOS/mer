@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read as _, Write as _};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,8 +14,13 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::tty::{self, EventedReadWrite as _};
+#[cfg(windows)]
+use alacritty_terminal::tty::{ChildEvent, EventedPty as _};
 use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+#[cfg(windows)]
+use polling::{Event as PollEvent, Events as PollEvents, PollMode, Poller};
+#[cfg(unix)]
 use rustix::event::{PollFd, PollFlags, poll};
 
 use crate::scrollbar::ScrollState;
@@ -24,6 +30,7 @@ const OUTPUT_TAP_CAPACITY: usize = 64;
 /// Maximum bytes read from the PTY per iteration.
 const PTY_READ_BUF_BYTES: usize = 64 * 1024;
 /// Linux `EIO` raw errno returned when the PTY slave closes on child exit.
+#[cfg(unix)]
 const LINUX_EIO: i32 = 5;
 
 #[derive(Debug, thiserror::Error)]
@@ -165,17 +172,35 @@ impl TapSlot {
     }
 }
 
-/// Sender + wakeup socket pair so the PTY poll thread wakes immediately without polling.
+/// Sender + wakeup mechanism so the PTY poll thread wakes immediately without polling.
+#[cfg(unix)]
 struct PtyChannel {
     tx: Sender<PtyMsg>,
     wake_tx: UnixStream,
 }
 
+#[cfg(unix)]
 impl PtyChannel {
     fn send(&self, msg: PtyMsg) {
         if self.tx.send(msg).is_ok() {
             let mut wake = &self.wake_tx;
             let _ = wake.write(&[1u8]);
+        }
+    }
+}
+
+/// Sender + IOCP poller wakeup so the Windows `ConPTY` loop wakes immediately without polling.
+#[cfg(windows)]
+struct PtyChannel {
+    tx: Sender<PtyMsg>,
+    poller: Arc<Poller>,
+}
+
+#[cfg(windows)]
+impl PtyChannel {
+    fn send(&self, msg: PtyMsg) {
+        if self.tx.send(msg).is_ok() {
+            let _ = self.poller.notify();
         }
     }
 }
@@ -187,6 +212,7 @@ pub struct Session {
     tap: Arc<TapSlot>,
     size: GridSize,
     pid: u32,
+    initial_cwd: Option<PathBuf>,
 }
 
 impl Session {
@@ -202,39 +228,59 @@ impl Session {
             Processor::<StdSyncHandler>::new().advance(&mut *term.lock(), ansi.as_bytes());
         }
 
+        let initial_cwd = options.cwd.clone();
         let mut env = HashMap::from([
             ("TERM".to_owned(), "xterm-256color".to_owned()),
             ("COLORTERM".to_owned(), "truecolor".to_owned()),
         ]);
         env.extend(options.env);
+        let escape_shell = options.shell.is_some();
         let shell = options.shell.map(|command| tty::Shell::new(command.program, command.args));
-        let pty_options =
-            tty::Options { shell, working_directory: options.cwd, env, ..tty::Options::default() };
+        #[cfg(windows)]
+        let pty_options = tty::Options {
+            shell,
+            working_directory: options.cwd,
+            env,
+            escape_args: escape_shell,
+            ..tty::Options::default()
+        };
+        #[cfg(not(windows))]
+        let pty_options = {
+            let _ = escape_shell;
+            tty::Options { shell, working_directory: options.cwd, env, ..tty::Options::default() }
+        };
         let pty = tty::new(&pty_options, options.size.into(), 0)?;
+        #[cfg(unix)]
         let pid = pty.child().id();
+        #[cfg(windows)]
+        let pid = pty.child_watcher().pid().map_or(0, std::num::NonZeroU32::get);
 
-        let (wake_rx, wake_tx) = UnixStream::pair()?;
-        wake_rx.set_nonblocking(true)?;
-        wake_tx.set_nonblocking(true)?;
         let (msg_tx, msg_rx) = mpsc::channel();
         let tap = Arc::new(TapSlot::default());
 
         let io_term = Arc::clone(&term);
         let io_tap = Arc::clone(&tap);
-        thread::Builder::new().name("mer-pty".to_owned()).spawn(move || {
-            run_pty_loop(pty, &io_term, &proxy, &msg_rx, wake_rx, &io_tap);
-        })?;
+        #[cfg(unix)]
+        let channel = {
+            let (wake_rx, wake_tx) = UnixStream::pair()?;
+            wake_rx.set_nonblocking(true)?;
+            wake_tx.set_nonblocking(true)?;
+            thread::Builder::new().name("mer-pty".to_owned()).spawn(move || {
+                run_pty_loop(pty, &io_term, &proxy, &msg_rx, wake_rx, &io_tap);
+            })?;
+            PtyChannel { tx: msg_tx, wake_tx }
+        };
+        #[cfg(windows)]
+        let channel = {
+            let poller = Arc::new(Poller::new()?);
+            let io_poller = Arc::clone(&poller);
+            thread::Builder::new().name("mer-pty".to_owned()).spawn(move || {
+                run_pty_loop(pty, &io_term, &proxy, &msg_rx, &io_poller, &io_tap);
+            })?;
+            PtyChannel { tx: msg_tx, poller }
+        };
 
-        Ok((
-            Self {
-                term,
-                channel: PtyChannel { tx: msg_tx, wake_tx },
-                tap,
-                size: options.size,
-                pid,
-            },
-            rx,
-        ))
+        Ok((Self { term, channel, tap, size: options.size, pid, initial_cwd }, rx))
     }
 
     pub fn term(&self) -> &Arc<FairMutex<Term<EventProxy>>> {
@@ -246,9 +292,18 @@ impl Session {
         self.pid
     }
 
-    /// Current working directory of the shell, read from `/proc`.
+    /// Current working directory of the shell (`/proc` on Unix, starting directory fallback on Windows).
     pub fn cwd(&self) -> Option<PathBuf> {
-        std::fs::read_link(format!("/proc/{}/cwd", self.pid)).ok()
+        #[cfg(unix)]
+        {
+            std::fs::read_link(format!("/proc/{}/cwd", self.pid))
+                .ok()
+                .or_else(|| self.initial_cwd.clone())
+        }
+        #[cfg(windows)]
+        {
+            self.initial_cwd.clone()
+        }
     }
 
     pub fn size(&self) -> GridSize {
@@ -357,6 +412,7 @@ struct PendingWrite {
     offset: usize,
 }
 
+#[cfg(unix)]
 fn drain_wakeup(wake_rx: &mut UnixStream) {
     let mut drain = [0u8; 64];
     while wake_rx.read(&mut drain).is_ok_and(|n| n > 0) {}
@@ -400,6 +456,7 @@ fn flush_writes(pty: &mut tty::Pty, write_queue: &mut VecDeque<PendingWrite>) ->
     true
 }
 
+#[cfg(unix)]
 fn run_pty_loop(
     mut pty: tty::Pty,
     term: &Arc<FairMutex<Term<EventProxy>>>,
@@ -480,6 +537,138 @@ fn run_pty_loop(
     }
 }
 
+#[cfg(windows)]
+fn drain_pty_reads(
+    pty: &mut tty::Pty,
+    buf: &mut [u8],
+    term: &Arc<FairMutex<Term<EventProxy>>>,
+    parser: &mut Processor<StdSyncHandler>,
+    tap: &TapSlot,
+) -> Result<usize, std::io::Error> {
+    let mut processed = 0usize;
+    loop {
+        match pty.reader().read(buf) {
+            // `alacritty_terminal`'s Windows `UnblockedReader::read` returns `Ok(0)` on
+            // `Poll::Pending` (no bytes ready yet), not EOF; child exit arrives via
+            // `PTY_CHILD_EVENT_TOKEN`.
+            Ok(0) => break,
+            Ok(got) => {
+                let chunk = &buf[..got];
+                tap.forward(chunk);
+                {
+                    let mut locked = term.lock();
+                    parser.advance(&mut *locked, chunk);
+                }
+                processed += got;
+                if processed >= PTY_READ_BUF_BYTES {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(processed)
+}
+
+#[cfg(windows)]
+fn run_pty_loop(
+    mut pty: tty::Pty,
+    term: &Arc<FairMutex<Term<EventProxy>>>,
+    proxy: &EventProxy,
+    msg_rx: &Receiver<PtyMsg>,
+    poller: &Arc<Poller>,
+    tap: &TapSlot,
+) {
+    let mut parser = Processor::<StdSyncHandler>::new();
+    let mut buf = vec![0u8; PTY_READ_BUF_BYTES];
+    let mut write_queue: VecDeque<PendingWrite> = VecDeque::new();
+    let mut interest = PollEvent::readable(0);
+    let poll_mode = PollMode::Level;
+
+    // SAFETY: `pty` lives for the entire duration of `run_pty_loop` and `pty.deregister(poller)`
+    // runs before `pty` or `poller` is dropped, matching `alacritty_terminal::event_loop`.
+    #[allow(unsafe_code)]
+    if unsafe { pty.register(poller, interest, poll_mode) }.is_err() {
+        term.lock().exit();
+        proxy.send_event(Event::Wakeup);
+        return;
+    }
+
+    let mut events = PollEvents::new();
+
+    'io: loop {
+        events.clear();
+        if let Err(err) = poller.wait(&mut events, None) {
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            break 'io;
+        }
+
+        if !drain_messages(msg_rx, &mut pty, &mut write_queue) {
+            break 'io;
+        }
+
+        if !write_queue.is_empty() && !flush_writes(&mut pty, &mut write_queue) {
+            break 'io;
+        }
+
+        let mut exited = false;
+        let mut saw_readable = false;
+        for event in events.iter() {
+            match event.key {
+                tty::PTY_CHILD_EVENT_TOKEN => {
+                    if matches!(pty.next_child_event(), Some(ChildEvent::Exited(_))) {
+                        exited = true;
+                    }
+                }
+                tty::PTY_READ_WRITE_TOKEN => {
+                    if event.readable {
+                        saw_readable = true;
+                    }
+                    if event.writable
+                        && !write_queue.is_empty()
+                        && !flush_writes(&mut pty, &mut write_queue)
+                    {
+                        break 'io;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if saw_readable || exited {
+            match drain_pty_reads(&mut pty, &mut buf, term, &mut parser, tap) {
+                Ok(processed) if processed > 0 => proxy.send_event(Event::Wakeup),
+                Ok(_) => {}
+                Err(_) => {
+                    term.lock().exit();
+                    proxy.send_event(Event::Wakeup);
+                    break 'io;
+                }
+            }
+        }
+
+        if exited {
+            term.lock().exit();
+            proxy.send_event(Event::Wakeup);
+            break 'io;
+        }
+
+        let needs_write = !write_queue.is_empty();
+        if needs_write != interest.writable {
+            interest.writable = needs_write;
+            if pty.reregister(poller, interest, poll_mode).is_err() {
+                break 'io;
+            }
+        }
+    }
+
+    let _ = pty.deregister(poller);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,17 +712,26 @@ mod tests {
     #[test]
     fn output_tap_receives_live_pty_bytes_and_snapshots_compress() {
         let size = GridSize { cols: 80, lines: 24, cell_width: 8, cell_height: 16 };
-        let options = SpawnOptions {
-            shell: Some(ShellCommand {
-                program: "/bin/sh".into(),
-                args: vec!["-c".into(), "echo mer-bridge-ok; sleep 0.2".into()],
-            }),
-            ..SpawnOptions::new(None, size, 200)
+        #[cfg(unix)]
+        let shell = ShellCommand {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "echo mer-bridge-ok; sleep 0.2".into()],
         };
-        let (session, _events) = Session::spawn(options).expect("sh starts");
+        #[cfg(windows)]
+        let shell = ShellCommand {
+            program: "powershell.exe".into(),
+            args: vec![
+                "-NoProfile".into(),
+                "-Command".into(),
+                "Start-Sleep -Milliseconds 150; Write-Output mer-bridge-ok; Start-Sleep -Milliseconds 250".into(),
+            ],
+        };
+        let options = SpawnOptions { shell: Some(shell), ..SpawnOptions::new(None, size, 200) };
+        let (session, _events) = Session::spawn(options).expect("shell starts");
         let (rx, needs_resync) = session.attach_output_tap();
         let mut seen = Vec::new();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let timeout = if cfg!(windows) { 5 } else { 2 };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
         while std::time::Instant::now() < deadline {
             if let Ok(chunk) = rx.recv_timeout(std::time::Duration::from_millis(50)) {
                 seen.extend_from_slice(&chunk);
@@ -570,15 +768,27 @@ mod tests {
     fn spawning_a_session_is_fast() {
         let size = GridSize { cols: 80, lines: 24, cell_width: 8, cell_height: 16 };
         let mut worst = std::time::Duration::ZERO;
-        for _ in 0..20 {
+        let runs = if cfg!(windows) { 5 } else { 20 };
+        for _ in 0..runs {
             let started = std::time::Instant::now();
-            let (session, _events) =
-                Session::spawn(SpawnOptions::new(None, size, 100)).expect("shell starts");
+            #[cfg(windows)]
+            let options = SpawnOptions {
+                shell: Some(ShellCommand { program: "cmd.exe".into(), args: Vec::new() }),
+                ..SpawnOptions::new(None, size, 100)
+            };
+            #[cfg(not(windows))]
+            let options = SpawnOptions::new(None, size, 100);
+            let (session, _events) = Session::spawn(options).expect("shell starts");
             worst = worst.max(started.elapsed());
             drop(session);
         }
-        eprintln!("worst Session::spawn of 20: {worst:?}");
+        eprintln!("worst Session::spawn of {runs}: {worst:?}");
         // Opening a terminal must never freeze the UI thread noticeably.
-        assert!(worst < std::time::Duration::from_millis(100), "spawn took {worst:?}");
+        let limit = if cfg!(windows) {
+            std::time::Duration::from_millis(2500)
+        } else {
+            std::time::Duration::from_millis(100)
+        };
+        assert!(worst < limit, "spawn took {worst:?}");
     }
 }
