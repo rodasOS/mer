@@ -753,35 +753,65 @@ impl WorkspaceView {
 
     pub(super) fn open_in_default_app(&self, rel_path: &str) {
         let Some(abs) = self.resolve_inspector_path(rel_path) else { return };
-        let _ = Command::new("xdg-open")
-            .arg(&abs)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            let _ = Command::new("explorer.exe")
+                .arg(&abs)
+                .creation_flags(0x0800_0000)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = Command::new("xdg-open")
+                .arg(&abs)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
     }
 
     pub(super) fn open_containing_folder(&self, rel_path: &str) {
         let Some(abs) = self.resolve_inspector_path(rel_path) else { return };
-        // On KDE Plasma, `dolphin --select` opens the folder and highlights the file.
-        if Command::new("dolphin")
-            .arg("--select")
-            .arg(&abs)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .is_ok()
+        #[cfg(windows)]
         {
-            return;
+            use std::os::windows::process::CommandExt as _;
+            let mut arg = std::ffi::OsString::from("/select,");
+            arg.push(&abs);
+            let _ = Command::new("explorer.exe")
+                .arg(arg)
+                .creation_flags(0x0800_0000)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
         }
-        let folder = abs.parent().unwrap_or(&abs);
-        let _ = Command::new("xdg-open")
-            .arg(folder)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        #[cfg(not(windows))]
+        {
+            // On KDE Plasma, `dolphin --select` opens the folder and highlights the file.
+            if Command::new("dolphin")
+                .arg("--select")
+                .arg(&abs)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .is_ok()
+            {
+                return;
+            }
+            let folder = abs.parent().unwrap_or(&abs);
+            let _ = Command::new("xdg-open")
+                .arg(folder)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
     }
 
     pub(super) fn open_dir_in_tab(&mut self, rel_path: &str, cx: &mut Context<Self>) {

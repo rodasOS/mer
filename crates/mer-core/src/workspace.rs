@@ -955,18 +955,25 @@ pub struct InvalidData(pub &'static str);
 /// The home folder, read once.
 fn home_dir() -> Option<&'static Path> {
     static HOME: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    HOME.get_or_init(|| std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()))
-        .as_deref()
+    HOME.get_or_init(|| {
+        let env = std::env::var_os("HOME");
+        #[cfg(windows)]
+        let env = env.or_else(|| std::env::var_os("USERPROFILE"));
+        env.map(PathBuf::from).filter(|p| p.is_absolute())
+    })
+    .as_deref()
 }
 
-/// A folder as a short name: its last component, `~` for `home`, `/` for the root.
+/// A folder as a short name: its last component, `~` for `home`, `/` or `C:\` for a root.
 fn folder_label<'a>(path: &'a Path, home: Option<&Path>) -> Option<&'a str> {
     if home.is_some_and(|home| home == path) {
         return Some("~");
     }
     match path.file_name() {
         Some(name) => name.to_str(),
-        None => path.to_str().filter(|text| *text == "/"),
+        None => path
+            .to_str()
+            .filter(|text| *text == "/" || (path.has_root() && path.parent().is_none())),
     }
 }
 

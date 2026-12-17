@@ -1320,16 +1320,24 @@ impl WorkspaceView {
         })
     }
 
-    /// `/home/user/x` as `~/x`.
+    /// `/home/user/x` or `C:\Users\user\x` as `~/x`.
     fn shorten_home(text: &str) -> String {
         static HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-        let Some(home) = HOME.get_or_init(|| std::env::var("HOME").ok()) else {
+        let Some(home) = HOME.get_or_init(|| {
+            let env = std::env::var("HOME").ok();
+            #[cfg(windows)]
+            let env = env.or_else(|| std::env::var("USERPROFILE").ok());
+            env
+        }) else {
             return text.to_owned();
         };
         if text == home {
             return "~".to_owned();
         }
-        match text.strip_prefix(home.as_str()).and_then(|rest| rest.strip_prefix('/')) {
+        match text
+            .strip_prefix(home.as_str())
+            .and_then(|rest| rest.strip_prefix('/').or_else(|| rest.strip_prefix('\\')))
+        {
             Some(rest) => format!("~/{rest}"),
             None => text.to_owned(),
         }
@@ -1587,15 +1595,16 @@ impl WorkspaceView {
             .child(
                 div()
                     .id("window-drag-space")
+                    .window_control_area(gpui::WindowControlArea::Drag)
                     .flex_1()
                     .min_w(self.ui_px(24.0))
                     .h_full()
                     .on_drop::<drag::DraggedTab>(cx.listener(
-                    |this, dragged: &drag::DraggedTab, _, cx| {
-                        let last = this.model.active_space().tabs().len().saturating_sub(1);
-                        this.move_tab(dragged.index, last, cx);
-                    },
-                )),
+                        |this, dragged: &drag::DraggedTab, _, cx| {
+                            let last = this.model.active_space().tabs().len().saturating_sub(1);
+                            this.move_tab(dragged.index, last, cx);
+                        },
+                    )),
             )
             .children(context_chips)
             .children(changes_chip)

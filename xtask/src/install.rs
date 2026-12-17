@@ -1,6 +1,7 @@
 //! `cargo xtask install` / `uninstall`: per-user install of the release binary.
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -54,7 +55,10 @@ fn write_atomic(dest: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let result = (|| -> Result<()> {
         let mut file = fs::File::create(&tmp)?;
         file.write_all(bytes)?;
+        #[cfg(unix)]
         file.set_permissions(fs::Permissions::from_mode(mode))?;
+        #[cfg(not(unix))]
+        let _ = mode;
         file.sync_all()?;
         fs::rename(&tmp, dest)?;
         Ok(())
@@ -192,6 +196,7 @@ mod tests {
 
         let layout = install_files(home.path(), &src).unwrap();
         assert_eq!(fs::read(&layout.binary).unwrap(), b"binary-v1");
+        #[cfg(unix)]
         assert_eq!(fs::metadata(&layout.binary).unwrap().permissions().mode() & 0o777, 0o755);
         assert!(
             fs::read_to_string(&layout.desktop)

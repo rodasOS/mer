@@ -7,7 +7,8 @@ use gpui::{
     AnyElement, Bounds, BoxShadow, ClickEvent, Context, Corners, CursorStyle, Decorations,
     HitboxBehavior, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
     Point, ResizeEdge, Size, StatefulInteractiveElement, Styled, Tiling, Window, WindowButton,
-    WindowButtonLayout, canvas, div, hsla, point, prelude::FluentBuilder as _, px, size, svg,
+    WindowButtonLayout, WindowControlArea, canvas, div, hsla, point, prelude::FluentBuilder as _,
+    px, size, svg,
 };
 use mer_core::Accent;
 
@@ -227,16 +228,30 @@ pub(super) fn wrap_window_frame(
         .into_any_element()
 }
 
+/// Cross-platform fallback button layout (Minimize, Maximize, Close on the right).
+fn default_button_layout() -> WindowButtonLayout {
+    WindowButtonLayout {
+        left: [None, None, None],
+        right: [
+            Some(WindowButton::Minimize),
+            Some(WindowButton::Maximize),
+            Some(WindowButton::Close),
+        ],
+    }
+}
+
 /// Returns `(left_controls, right_controls)` following the desktop's button layout.
 pub(super) fn render_window_controls(
     view: &WorkspaceView,
     window: &Window,
     cx: &mut Context<WorkspaceView>,
 ) -> (Vec<AnyElement>, Vec<AnyElement>) {
-    if matches!(window.window_decorations(), Decorations::Server) {
+    // On Windows, `TitlebarOptions::appears_transparent` hides the native title bar while
+    // `window_decorations()` reports `Decorations::Server`, so we still render the buttons.
+    if matches!(window.window_decorations(), Decorations::Server) && !cfg!(target_os = "windows") {
         return (Vec::new(), Vec::new());
     }
-    let layout = cx.button_layout().unwrap_or_else(WindowButtonLayout::linux_default);
+    let layout = cx.button_layout().unwrap_or_else(default_button_layout);
     let maximized = window.is_maximized();
     let mut render_side = |buttons: &[Option<WindowButton>]| {
         buttons
@@ -266,9 +281,15 @@ fn render_control_button(
         WindowButton::Maximize => ("win-maximize", "Maximize", MAXIMIZE_SVG),
         WindowButton::Close => ("win-close", "Close", CLOSE_SVG),
     };
+    let control_area = match button {
+        WindowButton::Minimize => WindowControlArea::Min,
+        WindowButton::Maximize => WindowControlArea::Max,
+        WindowButton::Close => WindowControlArea::Close,
+    };
     div()
         .id(id)
         .group(id)
+        .window_control_area(control_area)
         .flex_none()
         .flex()
         .items_center()

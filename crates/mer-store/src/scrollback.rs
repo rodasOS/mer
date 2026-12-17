@@ -119,6 +119,7 @@ mod tests {
         assert_eq!(store.read(pane), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn history_files_are_private() {
         use std::os::unix::fs::PermissionsExt;

@@ -326,6 +326,7 @@ mod tests {
         ws
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_database_and_its_directory_are_private() {
         use std::os::unix::fs::PermissionsExt;

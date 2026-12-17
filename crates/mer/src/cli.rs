@@ -41,7 +41,8 @@ pub enum Command {
     },
     /// Print the shell integration that lets mer name tabs after the command you run.
     ///
-    /// Add `eval "$(mer shell-init zsh)"` to ~/.zshrc (Settings > Agents does it for you).
+    /// Add `eval "$(mer shell-init zsh)"` to ~/.zshrc or `Invoke-Expression (& mer shell-init pwsh | Out-String)`
+    /// to your PowerShell $PROFILE (Settings > Agents does it for you).
     ShellInit {
         /// The shell to print it for.
         #[arg(value_enum)]
@@ -65,6 +66,7 @@ pub enum Command {
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellKind {
     Zsh,
+    Pwsh,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,6 +201,10 @@ pub fn run() -> ExitCode {
         }
         Some(Command::ShellInit { shell: ShellKind::Zsh }) => {
             print!("{}", mer_agents::zsh_init_script());
+            ExitCode::SUCCESS
+        }
+        Some(Command::ShellInit { shell: ShellKind::Pwsh }) => {
+            print!("{}", mer_agents::pwsh_init_script());
             ExitCode::SUCCESS
         }
         Some(Command::Ctl { command }) => run_ctl(&command),
@@ -425,6 +431,10 @@ mod tests {
         assert_eq!(
             parse(&["shell-init", "zsh"]).command,
             Some(Command::ShellInit { shell: ShellKind::Zsh })
+        );
+        assert_eq!(
+            parse(&["shell-init", "pwsh"]).command,
+            Some(Command::ShellInit { shell: ShellKind::Pwsh })
         );
         assert!(Cli::try_parse_from(["mer", "shell-init", "fish"]).is_err());
     }

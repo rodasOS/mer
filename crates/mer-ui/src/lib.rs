@@ -84,10 +84,14 @@ fn window_options(ui: &mer_store::UiState, cx: &App) -> WindowOptions {
     }
 }
 
-/// Opens the main window on the existing view, unless one is already open.
+/// Opens the main window on the existing view, or activates it when already open.
 pub(crate) fn open_main_window(cx: &mut App) {
     let Some(view) = cx.try_global::<MainView>().map(|main| main.view.clone()) else { return };
     if view.read(cx).has_window() {
+        #[cfg(windows)]
+        if let Some(window) = cx.windows().into_iter().next() {
+            let _ = window.update(cx, |_, window, _| window.activate_window());
+        }
         return;
     }
     let options = window_options(&view.read(cx).saved_ui(), cx);

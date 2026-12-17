@@ -1067,10 +1067,17 @@ fn wire_button(button: UiButton) -> Option<MouseButton> {
 }
 
 fn base_font(look: &Look) -> Font {
+    #[cfg(windows)]
+    let fallbacks = Some(gpui::FontFallbacks::from_fonts(vec![
+        "Cascadia Mono".to_owned(),
+        "Consolas".to_owned(),
+    ]));
+    #[cfg(not(windows))]
+    let fallbacks = None;
     Font {
         family: look.family.clone(),
         features: gpui::FontFeatures::default(),
-        fallbacks: None,
+        fallbacks,
         weight: FontWeight::NORMAL,
         style: FontStyle::Normal,
     }

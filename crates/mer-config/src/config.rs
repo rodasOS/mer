@@ -144,14 +144,28 @@ impl Default for Config {
     }
 }
 
+/// Default monospace font family for terminals on this platform.
+#[cfg(windows)]
+pub const DEFAULT_FONT_FAMILY: &str = "Cascadia Mono";
+/// Default monospace font family for terminals on this platform.
+#[cfg(not(windows))]
+pub const DEFAULT_FONT_FAMILY: &str = "JetBrainsMono Nerd Font Mono";
+
+/// Default interface font family on this platform.
+#[cfg(windows)]
+pub const DEFAULT_UI_FONT: &str = "Segoe UI";
+/// Default interface font family on this platform.
+#[cfg(not(windows))]
+pub const DEFAULT_UI_FONT: &str = "Inter";
+
 impl Default for Appearance {
     fn default() -> Self {
         Self {
             theme: "mocha".into(),
-            font_family: "JetBrainsMono Nerd Font Mono".into(),
+            font_family: DEFAULT_FONT_FAMILY.into(),
             font_size: 14.0,
             line_height: 1.35,
-            ui_font: "Inter".into(),
+            ui_font: DEFAULT_UI_FONT.into(),
             ui_scale: 1.0,
             sidebar_side: SidebarSide::default(),
         }
@@ -223,10 +237,10 @@ mod tests {
         let c = Config::default();
         assert_eq!(c.version, 1);
         assert_eq!(c.appearance.theme, "mocha");
-        assert_eq!(c.appearance.font_family, "JetBrainsMono Nerd Font Mono");
+        assert_eq!(c.appearance.font_family, DEFAULT_FONT_FAMILY);
         assert!((c.appearance.font_size - 14.0).abs() < f32::EPSILON);
         assert!((c.appearance.line_height - 1.35).abs() < f32::EPSILON);
-        assert_eq!(c.appearance.ui_font, "Inter");
+        assert_eq!(c.appearance.ui_font, DEFAULT_UI_FONT);
         assert!((c.appearance.ui_scale - 1.0).abs() < f32::EPSILON);
         assert_eq!(c.terminal.shell, None);
         assert_eq!(c.terminal.scrollback, 10_000);

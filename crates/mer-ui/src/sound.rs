@@ -2,6 +2,7 @@
 //! own, so the interface never waits for audio.
 
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -9,6 +10,7 @@ use std::time::{Duration, Instant};
 const MIN_GAP: Duration = Duration::from_millis(1500);
 
 /// Folders of the desktop's sound themes, most specific first.
+#[cfg(not(windows))]
 const THEME_DIRS: [&str; 3] = [
     "/usr/share/sounds/ocean/stereo",
     "/usr/share/sounds/freedesktop/stereo",
@@ -28,7 +30,7 @@ pub fn resolve(sound: &str, dirs: &[&Path]) -> Option<PathBuf> {
     if sound.is_empty() {
         return None;
     }
-    if sound.contains('/') {
+    if sound.contains(['/', '\\']) {
         let path = expand_home(sound);
         return path.is_file().then_some(path);
     }
@@ -42,7 +44,10 @@ pub fn resolve(sound: &str, dirs: &[&Path]) -> Option<PathBuf> {
 }
 
 fn expand_home(path: &str) -> PathBuf {
-    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+    let home = std::env::var_os("HOME");
+    #[cfg(windows)]
+    let home = home.or_else(|| std::env::var_os("USERPROFILE"));
+    match (path.strip_prefix("~/"), home) {
         (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
         _ => PathBuf::from(path),
     }
@@ -58,45 +63,98 @@ pub fn player_volume(percent: u32) -> (String, String) {
 }
 
 /// Plays the sound in the background at `volume` percent. Does nothing when the volume is 0,
-/// when the file is missing, when no player is installed, or while KDE's "Do not disturb" is on.
+/// when the file is missing, when no player is installed, or while desktop "Do not disturb" is on.
 pub fn play(sound: &str, volume: u32) {
     if volume == 0 {
         return;
     }
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(home).join(".local/share/sounds"));
-    }
-    dirs.extend(THEME_DIRS.iter().map(PathBuf::from));
-    let refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
-    let Some(file) = resolve(sound, &refs) else {
-        tracing::debug!(sound, "sound not found");
-        return;
-    };
-    std::thread::spawn(move || {
-        if do_not_disturb() {
-            return;
+    #[cfg(not(windows))]
+    {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(PathBuf::from(home).join(".local/share/sounds"));
         }
-        // PipeWire's player first, then PulseAudio's.
-        let (pipewire, pulse) = player_volume(volume);
-        for (player, level) in [("pw-play", pipewire), ("paplay", pulse)] {
-            let started = Command::new(player)
-                .arg(format!("--volume={level}"))
-                .arg(&file)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            if started.is_ok_and(|status| status.success()) {
+        dirs.extend(THEME_DIRS.iter().map(PathBuf::from));
+        let refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+        let Some(file) = resolve(sound, &refs) else {
+            tracing::debug!(sound, "sound not found");
+            return;
+        };
+        std::thread::spawn(move || {
+            if do_not_disturb() {
                 return;
             }
+            // PipeWire's player first, then PulseAudio's.
+            let (pipewire, pulse) = player_volume(volume);
+            for (player, level) in [("pw-play", pipewire), ("paplay", pulse)] {
+                let started = Command::new(player)
+                    .arg(format!("--volume={level}"))
+                    .arg(&file)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                if started.is_ok_and(|status| status.success()) {
+                    return;
+                }
+            }
+            tracing::debug!("no sound player found (pw-play, paplay)");
+        });
+    }
+    #[cfg(windows)]
+    {
+        let Some(file) = resolve_windows_sound(sound) else {
+            tracing::debug!(sound, "sound not found");
+            return;
+        };
+        std::thread::spawn(move || {
+            play_wav_windows(&file);
+        });
+    }
+}
+
+#[cfg(windows)]
+fn resolve_windows_sound(sound: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        dirs.push(PathBuf::from(home).join("Sounds"));
+    }
+    let media = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("Media");
+    dirs.push(media.clone());
+    let refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+    if let Some(found) = resolve(sound, &refs) {
+        return Some(found);
+    }
+    let fallbacks: &[&str] = match sound.trim() {
+        "message-attention" => {
+            &["Windows Notify System Generic.wav", "Windows Exclamation.wav", "ding.wav"]
         }
-        tracing::debug!("no sound player found (pw-play, paplay)");
-    });
+        "complete" => &["Windows Notify.wav", "chimes.wav", "ding.wav"],
+        _ => &[],
+    };
+    fallbacks.iter().map(|name| media.join(name)).find(|path| path.is_file())
+}
+
+#[cfg(windows)]
+fn play_wav_windows(path: &Path) {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is a valid null-terminated UTF-16 string and `PlaySoundW` reads it
+    // synchronously before returning when `SND_FILENAME | SND_ASYNC` is passed.
+    #[allow(unsafe_code)]
+    unsafe {
+        PlaySoundW(wide.as_ptr(), std::ptr::null_mut(), SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+    }
 }
 
 /// Is the desktop asking not to be disturbed? Asks the notification service; any failure
 /// means "no".
+#[cfg(not(windows))]
 fn do_not_disturb() -> bool {
     Command::new("busctl")
         .args([

@@ -427,6 +427,7 @@ impl WorkspaceView {
                     )
                     .into_any_element(),
             ),
+            #[cfg(not(windows))]
             setting_row(
                 ui,
                 "Remember window position",
@@ -436,11 +437,13 @@ impl WorkspaceView {
         ]
     }
 
+    #[cfg(not(windows))]
     fn remember_position_control(&self, ui: Ui, cx: &mut Context<Self>) -> AnyElement {
         let on = self.settings.remember_position;
         self.switch(ui, "remember-pos", on, move |this, cx| this.set_remember_position(!on, cx), cx)
     }
 
+    #[cfg(not(windows))]
     fn set_remember_position(&mut self, on: bool, cx: &mut Context<Self>) {
         let result = if on { crate::kwin::enable() } else { crate::kwin::disable() };
         self.settings.remember_position = crate::kwin::is_enabled();
@@ -679,8 +682,16 @@ impl WorkspaceView {
             ),
             setting_row(
                 ui,
-                "Shell integration (zsh)",
-                "Tabs show the exact command you ran (`ionic serve`) instead of only the program's own name. Adds one line to ~/.zshrc; it does nothing outside mer",
+                if cfg!(windows) {
+                    "Shell integration (PowerShell)"
+                } else {
+                    "Shell integration (zsh)"
+                },
+                if cfg!(windows) {
+                    "Tabs show the exact command you ran (`ionic serve`) instead of only the program's own name. Adds one line to your PowerShell $PROFILE; it does nothing outside mer"
+                } else {
+                    "Tabs show the exact command you ran (`ionic serve`) instead of only the program's own name. Adds one line to ~/.zshrc; it does nothing outside mer"
+                },
                 hook_button("hooks-shell", HookTarget::Shell, cx).into_any_element(),
             ),
         ];
@@ -1028,7 +1039,10 @@ impl WorkspaceView {
 // ----- hook installation -----
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+    let env = std::env::var_os("HOME");
+    #[cfg(windows)]
+    let env = env.or_else(|| std::env::var_os("USERPROFILE"));
+    env.map(PathBuf::from)
 }
 
 /// Path of this executable, or `mer` (looked up in `PATH`) if it cannot be known or no longer
@@ -1098,15 +1112,39 @@ fn plan_codex(home: &Path, exe: &str) -> Result<HookPlan, String> {
 }
 
 fn plan_shell(home: &Path) -> HookPlan {
-    let path = home.join(".zshrc");
-    let current = std::fs::read_to_string(&path).unwrap_or_default();
-    let (new_text, changed) = mer_agents::patch_zshrc(&current);
-    let summary = vec![
-        format!("Will add one line to {} (a backup is kept as .zshrc.bak-mer):", path.display()),
-        mer_agents::ZSHRC_LINE.to_owned(),
-        "It reports each command to mer and only acts inside a mer terminal.".to_owned(),
-    ];
-    HookPlan { target: HookTarget::Shell, path, new_text, changed, summary }
+    #[cfg(windows)]
+    {
+        let pwsh7 = home.join("Documents").join("PowerShell");
+        let win_ps = home.join("Documents").join("WindowsPowerShell");
+        let dir = if pwsh7.exists() || !win_ps.exists() { pwsh7 } else { win_ps };
+        let path = dir.join("Microsoft.PowerShell_profile.ps1");
+        let current = std::fs::read_to_string(&path).unwrap_or_default();
+        let (new_text, changed) = mer_agents::patch_pwsh_profile(&current);
+        let summary = vec![
+            format!(
+                "Will add one line to {} (a backup is kept as Microsoft.PowerShell_profile.ps1.bak-mer):",
+                path.display()
+            ),
+            mer_agents::PWSH_PROFILE_LINE.to_owned(),
+            "It reports each command to mer and only acts inside a mer terminal.".to_owned(),
+        ];
+        HookPlan { target: HookTarget::Shell, path, new_text, changed, summary }
+    }
+    #[cfg(not(windows))]
+    {
+        let path = home.join(".zshrc");
+        let current = std::fs::read_to_string(&path).unwrap_or_default();
+        let (new_text, changed) = mer_agents::patch_zshrc(&current);
+        let summary = vec![
+            format!(
+                "Will add one line to {} (a backup is kept as .zshrc.bak-mer):",
+                path.display()
+            ),
+            mer_agents::ZSHRC_LINE.to_owned(),
+            "It reports each command to mer and only acts inside a mer terminal.".to_owned(),
+        ];
+        HookPlan { target: HookTarget::Shell, path, new_text, changed, summary }
+    }
 }
 
 /// Backs up the existing file, then writes the new text atomically.
@@ -1217,6 +1255,7 @@ mod tests {
         assert!(!plan_claude(home.path(), "/bin/mer").expect("plans again").changed);
     }
 
+    #[cfg(unix)]
     #[test]
     fn installing_hooks_keeps_a_private_settings_file_private() {
         use std::os::unix::fs::PermissionsExt;
@@ -1257,15 +1296,33 @@ mod tests {
     #[test]
     fn shell_plan_appends_one_line_and_is_idempotent() {
         let home = tempfile::tempdir().expect("temp home");
-        std::fs::write(home.path().join(".zshrc"), "export A=1\n").expect("write");
+        #[cfg(windows)]
+        let (file, backup_file, initial, expected_cmd) = {
+            let dir = home.path().join("Documents").join("PowerShell");
+            std::fs::create_dir_all(&dir).expect("dir");
+            (
+                dir.join("Microsoft.PowerShell_profile.ps1"),
+                dir.join("Microsoft.PowerShell_profile.ps1.bak-mer"),
+                "$env:A = 1\n",
+                "mer shell-init pwsh",
+            )
+        };
+        #[cfg(not(windows))]
+        let (file, backup_file, initial, expected_cmd) = (
+            home.path().join(".zshrc"),
+            home.path().join(".zshrc.bak-mer"),
+            "export A=1\n",
+            "mer shell-init zsh",
+        );
+        std::fs::write(&file, initial).expect("write");
 
         let plan = plan_shell(home.path());
         assert!(plan.changed);
         apply_plan(&plan).expect("applies");
-        let written = std::fs::read_to_string(home.path().join(".zshrc")).expect("read");
-        assert!(written.starts_with("export A=1\n") && written.contains("mer shell-init zsh"));
-        let backup = std::fs::read_to_string(home.path().join(".zshrc.bak-mer")).expect("backup");
-        assert_eq!(backup, "export A=1\n");
+        let written = std::fs::read_to_string(&file).expect("read");
+        assert!(written.starts_with(initial) && written.contains(expected_cmd));
+        let backup = std::fs::read_to_string(&backup_file).expect("backup");
+        assert_eq!(backup, initial);
 
         assert!(!plan_shell(home.path()).changed);
     }

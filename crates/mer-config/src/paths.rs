@@ -13,12 +13,39 @@ fn resolve(xdg: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) ->
     if h.as_os_str().is_empty() {
         return None;
     }
-    Some(h.join(".config").join("mer"))
+    #[cfg(windows)]
+    {
+        Some(h.join("AppData").join("Roaming").join("mer"))
+    }
+    #[cfg(not(windows))]
+    {
+        Some(h.join(".config").join("mer"))
+    }
 }
 
-/// `$XDG_CONFIG_HOME/mer` (when absolute), else `$HOME/.config/mer`.
+/// Configuration directory: `$XDG_CONFIG_HOME/mer` (when absolute), else `%APPDATA%\mer` on
+/// Windows or `$HOME/.config/mer` on Unix.
 pub fn config_dir() -> Option<PathBuf> {
-    resolve(std::env::var_os("XDG_CONFIG_HOME"), std::env::var_os("HOME"))
+    #[cfg(windows)]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            let p = PathBuf::from(xdg);
+            if p.is_absolute() {
+                return Some(p.join("mer"));
+            }
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let p = PathBuf::from(appdata);
+            if p.is_absolute() {
+                return Some(p.join("mer"));
+            }
+        }
+        resolve(None, std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")))
+    }
+    #[cfg(not(windows))]
+    {
+        resolve(std::env::var_os("XDG_CONFIG_HOME"), std::env::var_os("HOME"))
+    }
 }
 
 /// Path of `config.toml`.
@@ -38,14 +65,24 @@ mod tests {
 
     #[test]
     fn xdg_absolute_wins() {
-        let r = resolve(Some(OsString::from("/x")), Some(OsString::from("/h")));
-        assert_eq!(r, Some(PathBuf::from("/x/mer")));
+        #[cfg(windows)]
+        let (xdg, home, expected) = (r"C:\x", r"C:\h", r"C:\x\mer");
+        #[cfg(not(windows))]
+        let (xdg, home, expected) = ("/x", "/h", "/x/mer");
+
+        let r = resolve(Some(OsString::from(xdg)), Some(OsString::from(home)));
+        assert_eq!(r, Some(PathBuf::from(expected)));
     }
 
     #[test]
     fn relative_xdg_ignored() {
-        let r = resolve(Some(OsString::from("rel")), Some(OsString::from("/h")));
-        assert_eq!(r, Some(PathBuf::from("/h/.config/mer")));
+        #[cfg(windows)]
+        let (home, expected) = (r"C:\h", r"C:\h\AppData\Roaming\mer");
+        #[cfg(not(windows))]
+        let (home, expected) = ("/h", "/h/.config/mer");
+
+        let r = resolve(Some(OsString::from("rel")), Some(OsString::from(home)));
+        assert_eq!(r, Some(PathBuf::from(expected)));
     }
 
     #[test]
