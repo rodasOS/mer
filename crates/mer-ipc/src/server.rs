@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
@@ -13,6 +13,7 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use crate::bridge::{BridgeEvent, is_bridge_upgrade, serve_bridge};
 use crate::client::Client;
 use crate::protocol::{IpcError, Request, Response, decode_request, encode_response};
+use crate::sys::{UnixListener, UnixStream};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -66,12 +67,7 @@ impl Server {
 
     fn bind_internal(path: &Path, enable_bridge: bool) -> Result<BoundServer, IpcError> {
         if let Some(dir) = path.parent() {
-            fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-            // A `mer` directory made by an older version, or by hand, may be looser than 0700.
-            // Only our own directory is touched: `MER_SOCKET` may point anywhere.
-            if dir.file_name().is_some_and(|name| name == "mer") {
-                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-            }
+            prepare_socket_dir(dir)?;
         }
         if path.exists() {
             if Client::is_running(path) {
@@ -80,6 +76,7 @@ impl Server {
             fs::remove_file(path)?;
         }
         let listener = UnixListener::bind(path)?;
+        #[cfg(unix)]
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         let (tx, rx) = unbounded();
         let (bridge_tx, bridge_rx) = if enable_bridge {
@@ -172,4 +169,21 @@ fn handle(
     let mut stream = stream;
     let _ = stream.write_all(&encode_response(&response));
     let _ = stream.flush();
+}
+
+fn prepare_socket_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        // A `mer` directory made by an older version, or by hand, may be looser than 0700.
+        // Only our own directory is touched: `MER_SOCKET` may point anywhere.
+        if dir.file_name().is_some_and(|name| name == "mer") {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)?;
+    }
+    Ok(())
 }

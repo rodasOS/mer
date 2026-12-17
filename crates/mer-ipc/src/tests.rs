@@ -1,12 +1,13 @@
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures::channel::mpsc::UnboundedReceiver;
 use mer_agents::HookKind;
 
+use super::sys::{UnixListener, UnixStream};
 use super::*;
 
 fn temp_socket() -> (tempfile::TempDir, PathBuf) {
@@ -107,12 +108,17 @@ fn ping_gets_pong_and_is_running() {
     let (_server, _rx) = Server::bind(&path).unwrap();
     assert_eq!(Client::send(&path, &Request::Ping).unwrap(), Response::Pong);
     assert!(Client::is_running(&path));
-    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
-    let dir_mode = std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777;
-    assert_eq!(dir_mode, 0o700);
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let dir_mode =
+            std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+    }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_loose_socket_directory_is_tightened() {
     let (_dir, path) = temp_socket();
@@ -124,6 +130,7 @@ fn a_loose_socket_directory_is_tightened() {
     assert_eq!(mode, 0o700);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_directory_that_is_not_ours_is_left_alone() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -177,7 +184,7 @@ fn a_ctl_request_without_reply_times_out() {
 fn a_stale_socket_is_replaced() {
     let (_dir, path) = temp_socket();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    drop(UnixListener::bind(&path).unwrap());
     assert!(path.exists());
     let (_server, _rx) = Server::bind(&path).unwrap();
     assert!(Client::is_running(&path));
@@ -224,7 +231,7 @@ fn a_space_list_from_an_older_instance_still_reads() {
 fn send_with_timeout_fails_fast_when_peer_does_not_reply() {
     let (_dir, path) = temp_socket();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let listener = UnixListener::bind(&path).unwrap();
     let hold = std::thread::spawn(move || {
         let _conn = listener.accept().ok();
         std::thread::sleep(Duration::from_millis(400));

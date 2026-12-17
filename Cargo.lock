@@ -3034,6 +3034,7 @@ dependencies = [
  "rustix",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3048,6 +3049,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml_edit 0.25.20+spec-1.1.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3101,6 +3103,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "uds_windows",
 ]
 
 [[package]]
@@ -3124,6 +3127,7 @@ version = "0.1.1"
 dependencies = [
  "alacritty_terminal",
  "futures",
+ "polling",
  "rustix",
  "thiserror 2.0.21",
  "tracing",
@@ -3151,6 +3155,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

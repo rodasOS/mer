@@ -39,10 +39,13 @@ uuid = { version = "1", features = ["v7", "serde"] }
 mimalloc = "0.1"
 rustix = { version = "1", default-features = false, features = ["std", "thread", "event"] }
 zstd = "0.14"
+polling = "3.11"
+uds_windows = "1.2"
+windows-sys = "0.61"
 
 # Pinned on purpose: GPUI has no stable release, upgrade deliberately (see ADR 0001).
-gpui = { git = "https://github.com/zed-industries/zed", rev = "4a4c8150f03ef3c5e0c4f837dc0263c137f5b0ce", default-features = false, features = ["wayland", "font-kit"] }
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "4a4c8150f03ef3c5e0c4f837dc0263c137f5b0ce", default-features = false, features = ["wayland"] }
+gpui = { git = "https://github.com/zed-industries/zed", rev = "4a4c8150f03ef3c5e0c4f837dc0263c137f5b0ce", default-features = false }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "4a4c8150f03ef3c5e0c4f837dc0263c137f5b0ce", default-features = false }
 alacritty_terminal = "0.26"
 futures = "0.3"
 

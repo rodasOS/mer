@@ -1,5 +1,4 @@
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
@@ -7,6 +6,7 @@ use mer_bridge_proto::UPGRADE_REQUEST_LINE;
 
 use crate::bridge::is_bridge_ack;
 use crate::protocol::{IpcError, Request, Response, decode_response, encode_request};
+use crate::sys::UnixStream;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 /// Longer than the server's 2 s wait for a `Ctl` reply, so its "timed out" answer can arrive.
@@ -67,7 +67,7 @@ impl Client {
     ///
     /// # Errors
     /// Fails when no instance is listening, the upgrade handshake fails, or i/o times out.
-    pub fn connect_bridge(path: &Path) -> Result<UnixStream, IpcError> {
+    pub fn connect_bridge(path: &Path) -> Result<crate::IpcStream, IpcError> {
         let mut stream = UnixStream::connect(path)?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
         stream.set_read_timeout(Some(READ_TIMEOUT))?;

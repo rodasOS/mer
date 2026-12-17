@@ -2,7 +2,6 @@
 
 use std::io::{BufReader, Write as _};
 use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -10,6 +9,8 @@ use std::time::Duration;
 use futures::channel::mpsc::UnboundedSender;
 use mer_bridge_proto::{ClientMsg, HostMsg, UPGRADE_ACK_LINE, read_frame, write_frame};
 use serde::Deserialize;
+
+use crate::sys::UnixStream;
 
 const BRIDGE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
